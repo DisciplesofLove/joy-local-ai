@@ -1,0 +1,36 @@
+﻿[package]
+name = "joy-engine"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Joy Create's built-in local model engine: llama.cpp on Vulkan behind an OpenAI-compatible API"
+
+# Its own workspace: llama.cpp's MSBuild steps overflow Windows' 260-character
+# path limit inside the app's target folder, so build.ps1 builds this in a short
+# target folder and copies the binary next to joycreate.exe.
+[workspace]
+
+[[bin]]
+name = "joy-engine"
+path = "src/main.rs"
+
+[features]
+default = ["vulkan"]
+vulkan = ["llama-cpp-2/vulkan"]
+
+[dependencies]
+llama-cpp-2 = "0.1.161"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+futures-util = "0.3"
+minijinja = { version = "2", features = ["loop_controls", "json", "builtins"] }
+minijinja-contrib = { version = "2", features = ["pycompat"] }
+dirs = "6"
+regex = "1"
+
+[profile.release]
+debug = false
+
