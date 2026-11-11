@@ -28,7 +28,8 @@ cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul 2>nul && set" | ForEach-Obj
 # Cargo reports progress on stderr; failures are checked through $LASTEXITCODE.
 $env:PATH = "$vs\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja;$env:PATH"
 $env:CMAKE_GENERATOR = "Ninja"
-if (-not $env:JOY_ENGINE_TARGET) { $env:JOY_ENGINE_TARGET = "$env:USERPROFILE\.jet" }
+# The llama.cpp build cache is several GB: keep it off C: when D: exists.
+if (-not $env:JOY_ENGINE_TARGET) { $env:JOY_ENGINE_TARGET = if (Test-Path "D:\") { "D:\jet" } else { "$env:USERPROFILE\.jet" } }
 $env:CARGO_TARGET_DIR = $env:JOY_ENGINE_TARGET
 
 $cargoArgs = @($(if ($Test) { "test" } else { "build" }), "--manifest-path", "$PSScriptRoot\Cargo.toml")

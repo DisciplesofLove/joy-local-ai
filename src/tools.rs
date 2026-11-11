@@ -56,6 +56,17 @@ fn hermes_grammar(functions: &[&Value]) -> Option<String> {
     ))
 }
 
+/// A grammar for structured output: any JSON object, or JSON matching a schema.
+pub fn format_grammar(format: &crate::engine::OutputFormat) -> String {
+    let mut g = SchemaGrammar::default();
+    let root = match format {
+        crate::engine::OutputFormat::Json => "jobject".to_string(),
+        crate::engine::OutputFormat::Schema(schema) => g.value(schema, 0),
+    };
+    // Nothing after the value, or the model pads the reply with whitespace.
+    format!("root ::= {root}\n{}\n{JSON_RULES}", g.rules.join("\n"))
+}
+
 /// Shared JSON building blocks.
 const JSON_RULES: &str = r#"ws ::= [ \t\n]{0,16}
 jstring ::= "\"" jchar* "\""

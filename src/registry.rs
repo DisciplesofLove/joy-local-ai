@@ -15,6 +15,10 @@ pub struct ModelEntry {
     pub adapter: Option<PathBuf>,
     pub size: u64,
     pub source: &'static str,
+    /// Unix seconds.
+    pub modified: u64,
+    /// Ollama's sha256 digest of the weights.
+    pub digest: Option<String>,
 }
 
 pub fn joy_models_dir() -> Option<PathBuf> {
@@ -90,8 +94,10 @@ fn scan_gguf_dir(dir: &Path, out: &mut Vec<ModelEntry>, depth: usize) {
             name,
             size: entry.metadata().map(|m| m.len()).unwrap_or(0),
             adapter: adapter.exists().then_some(adapter),
+            modified: modified(&path),
             path,
             source: "gguf",
+            digest: None,
         });
     }
 }
@@ -156,7 +162,17 @@ fn ollama_entry(manifest: &Path, blobs: &Path, name: String) -> Option<ModelEntr
         adapter: blob("application/vnd.ollama.image.adapter").map(|(p, _)| p),
         size,
         source: "ollama",
+        modified: modified(manifest),
+        digest: value["config"]["digest"].as_str().map(|d| d.trim_start_matches("sha256:").to_string()),
     })
+}
+
+fn modified(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
 }
 
 fn is_gguf(path: &Path) -> bool {

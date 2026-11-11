@@ -1,14 +1,17 @@
-//! The inference worker: one thread that owns llama.cpp, keeps one model
-//! loaded, and runs chat jobs one after another. The KV cache is kept between
-//! jobs and only the part of the prompt that changed is evaluated again, which
-//! is what makes long agent loops fast: each step re-sends the whole
-//! conversation but only the newest tool result is new.
+//! The model scheduler and inference workers.
+//!
+//! Each loaded model gets its own worker thread, so a chat model and an
+//! embedding model (or two chat models) serve requests side by side. A worker
+//! keeps its KV cache between chat requests and only evaluates the part of the
+//! prompt that changed, which is what makes long agent loops fast. Workers
+//! unload after their keep-alive, and the least recently used one makes room
+//! when too many are loaded.
 
 use crate::prompt::{self, ToolFormat};
 use crate::registry::{self, ModelEntry};
 use crate::tools;
 use anyhow::{anyhow, Context as _, Result};
-use llama_cpp_2::context::params::LlamaContextParams;
+use llama_cpp_2::context::params::{LlamaContextParams, LlamaPoolingType};
 use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
@@ -19,13 +22,16 @@ use llama_cpp_2::token::data::LlamaTokenData;
 use llama_cpp_2::token::data_array::LlamaTokenDataArray;
 use llama_cpp_2::token::LlamaToken;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::oneshot;
 
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -33,8 +39,10 @@ pub struct EngineConfig {
     pub ctx_size: u32,
     /// Layers on the GPU. 999 means all of them.
     pub gpu_layers: u32,
-    /// Unload the model after this long without requests.
+    /// Unload a model after this long without requests.
     pub keep_alive: Duration,
+    /// Models kept loaded at once.
+    pub max_loaded: usize,
     pub extra_dirs: Vec<PathBuf>,
 }
 
@@ -48,6 +56,7 @@ impl EngineConfig {
             ctx_size: num("JOY_ENGINE_CTX", 32_768) as u32,
             gpu_layers: num("JOY_ENGINE_GPU_LAYERS", 999) as u32,
             keep_alive: Duration::from_secs(num("JOY_ENGINE_KEEP_ALIVE", 900)),
+            max_loaded: num("JOY_ENGINE_MAX_MODELS", 3).max(1) as usize,
             extra_dirs,
         }
     }
@@ -82,43 +91,130 @@ impl Default for Sampling {
     }
 }
 
-pub struct Job {
+/// What the model reads.
+#[derive(Debug, Clone)]
+pub enum ChatInput {
+    /// OpenAI-format messages, rendered with the model's chat template.
+    Messages(Vec<Value>),
+    /// Text used exactly as given (completions, `raw` generate).
+    Raw(String),
+}
+
+/// Structured output: the reply must be JSON, optionally matching a schema.
+#[derive(Debug, Clone)]
+pub enum OutputFormat {
+    Json,
+    Schema(Value),
+}
+
+pub struct ChatJob {
     pub model: String,
-    pub messages: Vec<Value>,
+    pub input: ChatInput,
     pub tools: Vec<Value>,
     /// False when the request said `tool_choice: "none"`.
     pub constrain_tools: bool,
+    pub format: Option<OutputFormat>,
+    /// Extra chat-template variables, such as `enable_thinking`.
+    pub template_vars: Map<String, Value>,
     pub sampling: Sampling,
+    /// Overrides the engine's keep-alive for this model; zero unloads after the request.
+    pub keep_alive: Option<Duration>,
     pub events: UnboundedSender<Event>,
+}
+
+pub struct EmbedJob {
+    pub model: String,
+    pub inputs: Vec<String>,
+    pub keep_alive: Option<Duration>,
+    pub reply: oneshot::Sender<Result<Embeddings>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Embeddings {
+    pub vectors: Vec<Vec<f32>>,
+    pub tokens: usize,
+    pub load_ms: u64,
 }
 
 #[derive(Debug)]
 pub enum Event {
-    Started { model: String, format: ToolFormat, thinking_open: bool, prompt_tokens: usize, cached_tokens: usize },
+    Started { model: String, format: ToolFormat, thinking_open: bool, prompt_tokens: usize, cached_tokens: usize, load_ms: u64, prompt_ms: u64 },
     Text(String),
-    Done { completion_tokens: usize, finish: &'static str, seconds: f64 },
+    Done { completion_tokens: usize, finish: &'static str, seconds: f64, gen_seconds: f64 },
     Error(String),
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct Status {
-    pub loaded: Option<String>,
-    pub loading: Option<String>,
+enum Work {
+    Chat(ChatJob),
+    Embed(EmbedJob),
+}
+
+impl Work {
+    fn keep_alive(&self) -> Option<Duration> {
+        match self {
+            Work::Chat(job) => job.keep_alive,
+            Work::Embed(job) => job.keep_alive,
+        }
+    }
+
+    fn fail(self, message: String) {
+        match self {
+            Work::Chat(job) => {
+                let _ = job.events.send(Event::Error(message));
+            }
+            Work::Embed(job) => {
+                let _ = job.reply.send(Err(anyhow!(message)));
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LoadedModel {
+    pub name: String,
+    pub path: PathBuf,
+    pub size: u64,
+    pub state: &'static str,
     pub ctx_size: u32,
     pub busy: bool,
-    pub gpu_offload: bool,
+    pub embedding_only: bool,
+    pub adapter: Option<PathBuf>,
+    pub architecture: String,
+    pub loaded_at: u64,
+    pub expires_at: u64,
+    pub requests: u64,
     pub last_tokens_per_second: Option<f64>,
 }
 
-pub struct Engine {
-    jobs: Mutex<mpsc::Sender<Command>>,
-    pub status: Arc<Mutex<Status>>,
-    pub config: EngineConfig,
+struct Handle {
+    tx: mpsc::Sender<Work>,
+    id: u64,
+    last_used: Instant,
 }
 
-enum Command {
-    Run(Job),
-    Unload,
+struct Shared {
+    workers: Mutex<HashMap<String, Handle>>,
+    status: Mutex<HashMap<String, LoadedModel>>,
+}
+
+pub struct Engine {
+    backend: Arc<LlamaBackend>,
+    shared: Arc<Shared>,
+    pub config: EngineConfig,
+    next_id: AtomicU64,
+    pub started: Instant,
+}
+
+pub fn debug() -> bool {
+    std::env::var_os("JOY_ENGINE_DEBUG").is_some()
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Engine {
@@ -127,151 +223,375 @@ impl Engine {
         if !debug() {
             backend.void_logs();
         }
-        let status = Arc::new(Mutex::new(Status { gpu_offload: backend.supports_gpu_offload(), ..Default::default() }));
+        Ok(Arc::new(Self {
+            backend: Arc::new(backend),
+            shared: Arc::new(Shared { workers: Mutex::new(HashMap::new()), status: Mutex::new(HashMap::new()) }),
+            config,
+            next_id: AtomicU64::new(1),
+            started: Instant::now(),
+        }))
+    }
+
+    pub fn gpu_offload(&self) -> bool {
+        self.backend.supports_gpu_offload()
+    }
+
+    pub fn find(&self, name: &str) -> Option<ModelEntry> {
+        registry::find(name, &self.config.extra_dirs)
+    }
+
+    fn missing(&self, name: &str) -> String {
+        format!(
+            "Model \"{name}\" isn't installed. Pull it on the Engine page, put a .gguf file in {}, or pull it with Ollama.",
+            registry::joy_models_dir().map(|d| d.display().to_string()).unwrap_or_default()
+        )
+    }
+
+    pub fn chat(&self, job: ChatJob) {
+        let model = job.model.clone();
+        self.dispatch(&model, Work::Chat(job));
+    }
+
+    pub fn embed(&self, job: EmbedJob) {
+        let model = job.model.clone();
+        self.dispatch(&model, Work::Embed(job));
+    }
+
+    fn dispatch(&self, name: &str, work: Work) {
+        let Some(entry) = self.find(name) else {
+            let message = self.missing(name);
+            work.fail(message);
+            return;
+        };
+        let mut workers = lock(&self.shared.workers);
+        let mut work = Some(work);
+        if let Some(handle) = workers.get_mut(&entry.name) {
+            handle.last_used = Instant::now();
+            match handle.tx.send(work.take().unwrap()) {
+                Ok(()) => return,
+                // The worker exited between our lookup and the send.
+                Err(mpsc::SendError(back)) => {
+                    work = Some(back);
+                    workers.remove(&entry.name);
+                }
+            }
+        }
+        // Make room: the least recently used idle model goes first.
+        while workers.len() >= self.config.max_loaded {
+            let status = lock(&self.shared.status);
+            let victim = workers
+                .iter()
+                .filter(|(name, _)| !status.get(*name).is_some_and(|s| s.busy))
+                .min_by_key(|(_, h)| h.last_used)
+                .or_else(|| workers.iter().min_by_key(|(_, h)| h.last_used))
+                .map(|(name, _)| name.clone());
+            drop(status);
+            match victim {
+                Some(name) => {
+                    eprintln!("joy-engine: unloading {name} to make room for {}", entry.name);
+                    workers.remove(&name);
+                }
+                None => break,
+            }
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
-        let worker_status = status.clone();
-        let worker_config = config.clone();
-        std::thread::Builder::new()
-            .name("joy-engine-worker".into())
-            .spawn(move || worker(backend, worker_config, rx, worker_status))?;
-        Ok(Arc::new(Self { jobs: Mutex::new(tx), status, config }))
-    }
-
-    pub fn submit(&self, job: Job) {
-        let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(mpsc::SendError(Command::Run(job))) = jobs.send(Command::Run(job)) {
-            let _ = job.events.send(Event::Error("The engine worker stopped.".into()));
+        let _ = tx.send(work.take().unwrap());
+        workers.insert(entry.name.clone(), Handle { tx, id, last_used: Instant::now() });
+        drop(workers);
+        let (backend, shared, config) = (self.backend.clone(), self.shared.clone(), self.config.clone());
+        let spawned = std::thread::Builder::new()
+            .name(format!("joy-engine-{}", entry.name))
+            .spawn(move || worker(backend, config, entry, rx, shared, id));
+        if let Err(error) = spawned {
+            eprintln!("joy-engine: couldn't start a worker: {error}");
         }
     }
 
-    pub fn unload(&self) {
-        let _ = self.jobs.lock().unwrap_or_else(|e| e.into_inner()).send(Command::Unload);
+    /// Unloads one model, or all of them. Queued requests still finish.
+    pub fn unload(&self, name: Option<&str>) {
+        let mut workers = lock(&self.shared.workers);
+        match name {
+            Some(name) => {
+                let key = self.find(name).map(|e| e.name).unwrap_or_else(|| name.to_string());
+                workers.remove(&key);
+            }
+            None => workers.clear(),
+        }
     }
 
-    pub fn status(&self) -> Status {
-        self.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    pub fn loaded(&self) -> Vec<LoadedModel> {
+        let mut list: Vec<LoadedModel> = lock(&self.shared.status).values().cloned().collect();
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        list
     }
 }
 
-pub fn debug() -> bool {
-    std::env::var_os("JOY_ENGINE_DEBUG").is_some()
-}
+/// Architectures that only make embeddings (no chat).
+const ENCODER_ONLY: &[&str] = &["bert", "nomic-bert", "nomic-bert-moe", "jina-bert-v2", "jina-bert-v3", "modern-bert", "neo-bert", "eurobert", "t5encoder"];
 
-fn set_status(status: &Mutex<Status>, f: impl FnOnce(&mut Status)) {
-    f(&mut status.lock().unwrap_or_else(|e| e.into_inner()));
-}
+fn worker(backend: Arc<LlamaBackend>, config: EngineConfig, entry: ModelEntry, rx: mpsc::Receiver<Work>, shared: Arc<Shared>, id: u64) {
+    let set = |f: &dyn Fn(&mut LoadedModel)| {
+        if let Some(s) = lock(&shared.status).get_mut(&entry.name) {
+            f(s);
+        }
+    };
+    lock(&shared.status).insert(
+        entry.name.clone(),
+        LoadedModel {
+            name: entry.name.clone(),
+            path: entry.path.clone(),
+            size: entry.size,
+            state: "loading",
+            ctx_size: 0,
+            busy: true,
+            embedding_only: false,
+            adapter: entry.adapter.clone(),
+            architecture: String::new(),
+            loaded_at: unix_now(),
+            expires_at: 0,
+            requests: 0,
+            last_tokens_per_second: None,
+        },
+    );
+    let load_started = Instant::now();
+    let loaded = load(&backend, &config, &entry);
+    let load_ms = load_started.elapsed().as_millis() as u64;
+    let (mut model, ctx_size) = match loaded {
+        Ok(ok) => ok,
+        Err(error) => {
+            let message = format!("Couldn't load {}: {error:#}", entry.name);
+            eprintln!("joy-engine: {message}");
+            retire(&shared, &entry.name, id);
+            while let Ok(work) = rx.try_recv() {
+                work.fail(message.clone());
+            }
+            return;
+        }
+    };
+    let mut adapter = match &entry.adapter {
+        Some(path) => match model.lora_adapter_init(path) {
+            Ok(adapter) => Some(adapter),
+            Err(error) => {
+                eprintln!("joy-engine: LoRA adapter {} not loaded: {error}", path.display());
+                None
+            }
+        },
+        None => None,
+    };
+    let architecture = model.meta_val_str("general.architecture").unwrap_or_default().trim_matches(char::from(0)).trim().to_string();
+    let embedding_only = ENCODER_ONLY.contains(&architecture.as_str());
+    let template = model.chat_template(None).ok().and_then(|t| t.to_string().ok());
+    let mut keep_alive = config.keep_alive;
+    set(&|s| {
+        s.state = "ready";
+        s.busy = false;
+        s.ctx_size = ctx_size;
+        s.embedding_only = embedding_only;
+        s.architecture = architecture.clone();
+        s.expires_at = unix_now() + keep_alive.as_secs();
+    });
+    eprintln!("joy-engine: loaded {} ({} MB, {architecture:?}, embedding only: {embedding_only}, ctx {ctx_size}) in {load_ms} ms", entry.name, entry.size / 1_048_576);
 
-fn worker(backend: LlamaBackend, config: EngineConfig, rx: mpsc::Receiver<Command>, status: Arc<Mutex<Status>>) {
-    let mut pending: Option<Job> = None;
+    let mut chat_ctx: Option<LlamaContext<'_>> = None;
+    let mut embed_ctx: Option<LlamaContext<'_>> = None;
+    let mut cache: Vec<LlamaToken> = Vec::new();
+    let mut first_load_ms = Some(load_ms);
+    let mut retired = false;
     loop {
-        let job = match pending.take() {
-            Some(job) => job,
-            None => match rx.recv() {
-                Ok(Command::Run(job)) => job,
-                Ok(Command::Unload) => continue,
-                Err(_) => return,
-            },
+        let work = match rx.recv_timeout(keep_alive) {
+            Ok(work) => work,
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {
+                // Leave the table first so no new work is sent, then finish what's queued.
+                retire(&shared, &entry.name, id);
+                retired = true;
+                match rx.try_recv() {
+                    Ok(work) => work,
+                    Err(_) => break,
+                }
+            }
         };
-        let Some(entry) = registry::find(&job.model, &config.extra_dirs) else {
-            let _ = job.events.send(Event::Error(format!(
-                "Model \"{}\" isn't installed. Put a .gguf file in {} or pull it with Ollama.",
-                job.model,
-                registry::joy_models_dir().map(|d| d.display().to_string()).unwrap_or_default()
-            )));
+        if let Some(k) = work.keep_alive() {
+            keep_alive = k;
+        }
+        set(&|s| {
+            s.busy = true;
+            s.requests += 1;
+        });
+        let load_ms = first_load_ms.take().unwrap_or(0);
+        match work {
+            Work::Chat(job) => {
+                if embedding_only {
+                    let _ = job.events.send(Event::Error(format!("{} is an embedding model and can't chat.", entry.name)));
+                } else {
+                    if chat_ctx.is_none() {
+                        match new_chat_context(&model, &backend, ctx_size) {
+                            Ok(mut ctx) => {
+                                if let Some(adapter) = adapter.as_mut() {
+                                    if let Err(error) = ctx.lora_adapter_set(adapter, 1.0) {
+                                        eprintln!("joy-engine: LoRA adapter not applied: {error}");
+                                    }
+                                }
+                                chat_ctx = Some(ctx);
+                            }
+                            Err(error) => {
+                                let _ = job.events.send(Event::Error(format!("Couldn't create a {ctx_size}-token context for {}: {error}. Try a smaller JOY_ENGINE_CTX.", entry.name)));
+                            }
+                        }
+                    }
+                    if let Some(ctx) = chat_ctx.as_mut() {
+                        let events = job.events.clone();
+                        match run_chat(&model, ctx, &mut cache, template.as_deref(), job, load_ms) {
+                            Ok(Some(tps)) => set(&|s| s.last_tokens_per_second = Some(tps)),
+                            Ok(None) => {}
+                            Err(error) => {
+                                // The cache may no longer match what's in the KV store.
+                                cache.clear();
+                                ctx.clear_kv_cache();
+                                let _ = events.send(Event::Error(format!("{error:#}")));
+                            }
+                        }
+                    }
+                }
+            }
+            Work::Embed(job) => {
+                let result = (|| {
+                    if embed_ctx.is_none() {
+                        embed_ctx = Some(new_embed_context(&model, &backend, None)?);
+                    }
+                    let ctx = embed_ctx.as_mut().unwrap();
+                    match run_embed(ctx, &model, embedding_only, &job.inputs) {
+                        Ok(result) => Ok(result),
+                        // Chat models have no pooling of their own: average the tokens.
+                        Err(error) if !embedding_only => {
+                            if debug() {
+                                eprintln!("joy-engine: no pooled embeddings ({error:#}); retrying with mean pooling");
+                            }
+                            embed_ctx = Some(new_embed_context(&model, &backend, Some(LlamaPoolingType::Mean))?);
+                            run_embed(embed_ctx.as_mut().unwrap(), &model, embedding_only, &job.inputs)
+                        }
+                        Err(error) => Err(error),
+                    }
+                })();
+                let _ = job.reply.send(result.map(|(vectors, tokens)| Embeddings { vectors, tokens, load_ms }));
+            }
+        }
+        set(&|s| {
+            s.busy = false;
+            s.expires_at = unix_now() + keep_alive.as_secs();
+        });
+        if retired {
             continue;
-        };
-        set_status(&status, |s| s.loading = Some(entry.name.clone()));
-        let loaded = load(&backend, &config, &entry);
-        set_status(&status, |s| s.loading = None);
-        let (mut model, ctx_size) = match loaded {
-            Ok(ok) => ok,
-            Err(error) => {
-                let _ = job.events.send(Event::Error(format!("Couldn't load {}: {error:#}", entry.name)));
-                continue;
-            }
-        };
-        let mut adapter = match &entry.adapter {
-            Some(path) => match model.lora_adapter_init(path) {
-                Ok(adapter) => Some(adapter),
-                Err(error) => {
-                    let _ = job.events.send(Event::Error(format!("Couldn't load the LoRA adapter {}: {error}", path.display())));
-                    continue;
-                }
-            },
-            None => None,
-        };
-        let template = model.chat_template(None).ok().and_then(|t| t.to_string().ok());
-        let threads = std::thread::available_parallelism().map(|n| n.get() as i32).unwrap_or(8);
-        let params = LlamaContextParams::default()
-            .with_n_ctx(NonZeroU32::new(ctx_size))
-            .with_n_batch(2048)
-            .with_n_ubatch(512)
-            .with_n_threads(threads)
-            .with_n_threads_batch(threads);
-        let mut ctx = match model.new_context(&backend, params) {
-            Ok(ctx) => ctx,
-            Err(error) => {
-                let _ = job.events.send(Event::Error(format!("Couldn't create a {ctx_size}-token context for {}: {error}. Try a smaller JOY_ENGINE_CTX.", entry.name)));
-                continue;
-            }
-        };
-        if let Some(adapter) = adapter.as_mut() {
-            if let Err(error) = ctx.lora_adapter_set(adapter, 1.0) {
-                eprintln!("joy-engine: LoRA adapter not applied: {error}");
-            }
         }
-        set_status(&status, |s| {
-            s.loaded = Some(entry.name.clone());
-            s.ctx_size = ctx_size;
-        });
-        eprintln!("joy-engine: loaded {} ({} MB, ctx {ctx_size})", entry.name, entry.size / 1_048_576);
+        if keep_alive.is_zero() {
+            retire(&shared, &entry.name, id);
+            retired = true;
+        }
+    }
+    if !retired {
+        retire(&shared, &entry.name, id);
+    }
+    drop(chat_ctx);
+    drop(embed_ctx);
+    drop(adapter);
+    drop(model);
+    lock(&shared.status).remove(&entry.name);
+    eprintln!("joy-engine: unloaded {}", entry.name);
+}
 
-        let mut cache: Vec<LlamaToken> = Vec::new();
-        let mut next = Some(job);
-        loop {
-            let job = match next.take() {
-                Some(job) => job,
-                None => match rx.recv_timeout(config.keep_alive) {
-                    Ok(Command::Run(job)) => job,
-                    Ok(Command::Unload) | Err(RecvTimeoutError::Timeout) => break,
-                    Err(RecvTimeoutError::Disconnected) => return,
-                },
-            };
-            if registry::find(&job.model, &config.extra_dirs).as_ref() != Some(&entry) {
-                pending = Some(job);
-                break;
-            }
-            set_status(&status, |s| s.busy = true);
-            let events = job.events.clone();
-            match run(&model, &mut ctx, &mut cache, template.as_deref(), job) {
-                Ok(tps) => set_status(&status, |s| s.last_tokens_per_second = tps),
-                Err(error) => {
-                    // The cache may no longer match what's in the KV store.
-                    cache.clear();
-                    ctx.clear_kv_cache();
-                    let _ = events.send(Event::Error(format!("{error:#}")));
-                }
-            }
-            set_status(&status, |s| s.busy = false);
-        }
-        drop(ctx);
-        drop(adapter);
-        drop(model);
-        set_status(&status, |s| {
-            s.loaded = None;
-            s.ctx_size = 0;
-        });
-        eprintln!("joy-engine: unloaded {}", entry.name);
+/// Removes this worker from the table if it's still the current one for the model.
+fn retire(shared: &Shared, name: &str, id: u64) {
+    let mut workers = lock(&shared.workers);
+    if workers.get(name).is_some_and(|h| h.id == id) {
+        workers.remove(name);
     }
 }
 
 fn load(backend: &LlamaBackend, config: &EngineConfig, entry: &ModelEntry) -> Result<(LlamaModel, u32)> {
-    let gpu_layers = if backend.supports_gpu_offload() { config.gpu_layers } else { 0 };
+    // BERT-style embedding models crash in llama.cpp's Vulkan encoder on this
+    // driver; they are small enough that the CPU is quick anyway.
+    let encoder_only = gguf_architecture(&entry.path).is_some_and(|a| ENCODER_ONLY.contains(&a.as_str()));
+    let gpu_layers = if !backend.supports_gpu_offload() || (encoder_only && std::env::var_os("JOY_ENGINE_EMBED_GPU").is_none()) { 0 } else { config.gpu_layers };
     let params = LlamaModelParams::default().with_n_gpu_layers(gpu_layers);
     let model = LlamaModel::load_from_file(backend, &entry.path, &params).with_context(|| entry.path.display().to_string())?;
     let trained = model.n_ctx_train();
     let ctx = if trained > 0 { config.ctx_size.min(trained) } else { config.ctx_size };
     Ok((model, ctx.max(2048)))
+}
+
+pub fn gguf_architecture(path: &std::path::Path) -> Option<String> {
+    let gguf = llama_cpp_2::gguf::GgufContext::from_file(path)?;
+    let index = gguf.find_key("general.architecture");
+    (index >= 0).then(|| gguf.val_str(index).map(String::from)).flatten()
+}
+
+fn threads() -> i32 {
+    std::thread::available_parallelism().map(|n| n.get() as i32).unwrap_or(8)
+}
+
+fn new_chat_context<'a>(model: &'a LlamaModel, backend: &LlamaBackend, ctx_size: u32) -> Result<LlamaContext<'a>> {
+    let params = LlamaContextParams::default()
+        .with_n_ctx(NonZeroU32::new(ctx_size))
+        .with_n_batch(2048)
+        .with_n_ubatch(512)
+        .with_n_threads(threads())
+        .with_n_threads_batch(threads());
+    Ok(model.new_context(backend, params)?)
+}
+
+fn new_embed_context<'a>(model: &'a LlamaModel, backend: &LlamaBackend, pooling: Option<LlamaPoolingType>) -> Result<LlamaContext<'a>> {
+    let trained = model.n_ctx_train();
+    let n = if trained > 0 { trained.min(8192) } else { 8192 };
+    let mut params = LlamaContextParams::default()
+        .with_embeddings(true)
+        .with_n_ctx(NonZeroU32::new(n))
+        // Non-causal models must see a whole input in one micro-batch.
+        .with_n_batch(n)
+        .with_n_ubatch(n)
+        .with_n_threads(threads())
+        .with_n_threads_batch(threads());
+    if let Some(pooling) = pooling {
+        params = params.with_pooling_type(pooling);
+    }
+    Ok(model.new_context(backend, params)?)
+}
+
+fn run_embed(ctx: &mut LlamaContext<'_>, model: &LlamaModel, encoder: bool, inputs: &[String]) -> Result<(Vec<Vec<f32>>, usize)> {
+    let n_ctx = ctx.n_ctx() as usize;
+    let mut vectors = Vec::with_capacity(inputs.len());
+    let mut total = 0;
+    for input in inputs {
+        let mut tokens = model.vocab().tokenize(input.as_bytes(), true, false);
+        // Long inputs are cut, as Ollama does with `truncate: true`.
+        tokens.truncate(n_ctx);
+        if tokens.is_empty() {
+            tokens.push(model.vocab().bos());
+        }
+        total += tokens.len();
+        // Encoder-only models have no KV memory at all; clearing it would crash.
+        if !encoder {
+            ctx.clear_kv_cache();
+        }
+        let mut batch = LlamaBatch::new(tokens.len(), 1);
+        batch.add_sequence(&tokens, 0, true)?;
+        if debug() {
+            eprintln!("joy-engine: embedding {} tokens", tokens.len());
+        }
+        // Only T5-style encoders take `encode`; BERT-family models run through `decode`.
+        if model.meta_val_str("general.architecture").is_ok_and(|a| a.trim_matches(char::from(0)) == "t5encoder") {
+            ctx.encode(&mut batch).map_err(|e| anyhow!("embedding: {e}"))?;
+        } else {
+            ctx.decode(&mut batch).map_err(|e| anyhow!("embedding: {e}"))?;
+        }
+        if debug() {
+            eprintln!("joy-engine: embedding evaluated");
+        }
+        let raw = ctx.embeddings_seq_ith(0).map_err(|_| anyhow!("This model has no pooled embeddings."))?;
+        let norm = raw.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-12);
+        vectors.push(raw.iter().map(|v| v / norm).collect());
+    }
+    Ok((vectors, total))
 }
 
 fn piece_text(model: &LlamaModel, token: LlamaToken) -> String {
@@ -305,10 +625,10 @@ impl Utf8Stream {
     }
 }
 
-/// Sampling with the tool grammar checked lazily, as llama.cpp's own server
-/// does: sample normally, and only if that token breaks the grammar run the
-/// grammar over the whole vocabulary. Checking every token against the grammar
-/// up front costs more than half the generation speed.
+/// Sampling with a grammar checked lazily, as llama.cpp's own server does:
+/// sample normally, and only if that token breaks the grammar run the grammar
+/// over the whole vocabulary. Checking every token against the grammar up
+/// front costs more than half the generation speed.
 struct Sampler {
     grammar: Option<LlamaSampler>,
     chain: LlamaSampler,
@@ -334,12 +654,15 @@ impl Sampler {
     }
 }
 
-fn run(model: &LlamaModel, ctx: &mut LlamaContext<'_>, cache: &mut Vec<LlamaToken>, template: Option<&str>, job: Job) -> Result<Option<f64>> {
+fn run_chat(model: &LlamaModel, ctx: &mut LlamaContext<'_>, cache: &mut Vec<LlamaToken>, template: Option<&str>, job: ChatJob, load_ms: u64) -> Result<Option<f64>> {
     let started = Instant::now();
     let vocab = model.vocab();
     let bos = piece_text(model, vocab.bos());
     let eos = piece_text(model, vocab.eos());
-    let built = prompt::build(template, &bos, &eos, &job.messages, &job.tools)?;
+    let built = match &job.input {
+        ChatInput::Messages(messages) => prompt::build(template, &bos, &eos, messages, &job.tools, &job.template_vars)?,
+        ChatInput::Raw(text) => prompt::Prompt { text: text.clone(), format: ToolFormat::HermesJson, thinking_open: false },
+    };
     let add_bos = vocab.should_add_bos() && (bos.is_empty() || !built.text.starts_with(&bos));
     let tokens = vocab.tokenize(built.text.as_bytes(), add_bos, true);
     if debug() {
@@ -367,17 +690,11 @@ fn run(model: &LlamaModel, ctx: &mut LlamaContext<'_>, cache: &mut Vec<LlamaToke
         common = 0;
     }
     cache.truncate(common);
-    let _ = job.events.send(Event::Started {
-        model: job.model.clone(),
-        format: built.format,
-        thinking_open: built.thinking_open,
-        prompt_tokens: tokens.len(),
-        cached_tokens: common,
-    });
 
     let n_batch = ctx.n_batch() as usize;
     let mut batch = LlamaBatch::new(n_batch.max(1), 1);
     let remaining = &tokens[common..];
+    let prompt_started = Instant::now();
     for (chunk_index, chunk) in remaining.chunks(n_batch).enumerate() {
         batch.clear();
         let base = common + chunk_index * n_batch;
@@ -391,6 +708,15 @@ fn run(model: &LlamaModel, ctx: &mut LlamaContext<'_>, cache: &mut Vec<LlamaToke
             return Ok(None);
         }
     }
+    let _ = job.events.send(Event::Started {
+        model: job.model.clone(),
+        format: built.format,
+        thinking_open: built.thinking_open,
+        prompt_tokens: tokens.len(),
+        cached_tokens: common,
+        load_ms,
+        prompt_ms: prompt_started.elapsed().as_millis() as u64,
+    });
 
     let mut grammar = None;
     if job.constrain_tools && !job.tools.is_empty() {
@@ -403,6 +729,12 @@ fn run(model: &LlamaModel, ctx: &mut LlamaContext<'_>, cache: &mut Vec<LlamaToke
                 Ok(sampler) => grammar = Some(sampler),
                 Err(error) => eprintln!("joy-engine: tool grammar rejected ({error}); calls are unconstrained"),
             }
+        }
+    } else if let Some(format) = &job.format {
+        let text = tools::format_grammar(format);
+        match LlamaSampler::grammar(model, &text, "root") {
+            Ok(sampler) => grammar = Some(sampler),
+            Err(error) => eprintln!("joy-engine: output grammar rejected ({error}); output is unconstrained"),
         }
     }
     let mut chain = Vec::new();
@@ -467,6 +799,6 @@ fn run(model: &LlamaModel, ctx: &mut LlamaContext<'_>, cache: &mut Vec<LlamaToke
     }
     let seconds = started.elapsed().as_secs_f64();
     let gen_seconds = gen_started.elapsed().as_secs_f64();
-    let _ = job.events.send(Event::Done { completion_tokens: produced, finish, seconds });
+    let _ = job.events.send(Event::Done { completion_tokens: produced, finish, seconds, gen_seconds });
     Ok((produced > 8 && gen_seconds > 0.0).then(|| produced as f64 / gen_seconds))
 }

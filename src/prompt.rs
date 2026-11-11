@@ -3,7 +3,7 @@
 //! Ollama do), and decides how tool calls will look in the model's output.
 
 use anyhow::{anyhow, Result};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 /// How a model writes tool calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,22 +37,22 @@ pub fn detect_format(template: &str) -> (ToolFormat, bool) {
 const CHATML: &str = "{%- for message in messages %}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{% endfor %}{%- if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
 
 /// `messages` and `tools` are in OpenAI wire format.
-pub fn build(template: Option<&str>, bos: &str, eos: &str, messages: &[Value], tools: &[Value]) -> Result<Prompt> {
+pub fn build(template: Option<&str>, bos: &str, eos: &str, messages: &[Value], tools: &[Value], vars: &Map<String, Value>) -> Result<Prompt> {
     let template = template.filter(|t| !t.trim().is_empty()).unwrap_or(CHATML);
     let (format, native) = detect_format(template);
     let normalized = normalize(messages);
     let inlined = || if tools.is_empty() { normalized.clone() } else { inline_tools(normalized.clone(), tools) };
     let attempt = if native && !tools.is_empty() {
-        render(template, bos, eos, &normalized, &Value::Array(tools.to_vec()))
+        render(template, bos, eos, &normalized, &Value::Array(tools.to_vec()), vars)
     } else {
-        render(template, bos, eos, &inlined(), &Value::Null)
+        render(template, bos, eos, &inlined(), &Value::Null, vars)
     };
     let (text, format) = match attempt {
         Ok(text) => (text, format),
         // Some templates use Jinja features we lack; ChatML keeps the model usable.
         Err(error) if template != CHATML => {
             eprintln!("joy-engine: chat template failed ({error:#}); falling back to ChatML");
-            (render(CHATML, bos, eos, &inlined(), &Value::Null)?, ToolFormat::HermesJson)
+            (render(CHATML, bos, eos, &inlined(), &Value::Null, vars)?, ToolFormat::HermesJson)
         }
         Err(error) => return Err(error),
     };
@@ -60,7 +60,7 @@ pub fn build(template: Option<&str>, bos: &str, eos: &str, messages: &[Value], t
     Ok(Prompt { text, format, thinking_open })
 }
 
-fn render(template: &str, bos: &str, eos: &str, messages: &[Value], tools: &Value) -> Result<String> {
+fn render(template: &str, bos: &str, eos: &str, messages: &[Value], tools: &Value, vars: &Map<String, Value>) -> Result<String> {
     let mut env = minijinja::Environment::new();
     env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
     env.add_function("raise_exception", |message: String| -> Result<String, minijinja::Error> {
@@ -80,6 +80,9 @@ fn render(template: &str, bos: &str, eos: &str, messages: &[Value], tools: &Valu
     });
     if !tools.is_null() {
         ctx["tools"] = tools.clone();
+    }
+    for (key, value) in vars {
+        ctx[key] = value.clone();
     }
     tmpl.render(minijinja::Value::from_serialize(&ctx)).map_err(|e| anyhow!("{e:#}"))
 }
@@ -190,7 +193,7 @@ mod tests {
             json!({"role":"user","content":"hi"}),
             json!({"role":"assistant","content":null,"tool_calls":[{"id":"1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a\"}"}}]}),
         ];
-        let p = build(Some(QWEN_LIKE), "", "", &messages, &[tool()]).unwrap();
+        let p = build(Some(QWEN_LIKE), "", "", &messages, &[tool()], &Map::new()).unwrap();
         assert_eq!(p.format, ToolFormat::HermesJson);
         assert!(p.text.contains("\"name\":\"read_file\""), "{}", p.text);
         assert!(p.text.contains(r#""arguments": {"path":"a"}"#), "{}", p.text);
@@ -199,7 +202,7 @@ mod tests {
     #[test]
     fn plain_template_gets_tools_inlined() {
         let messages = vec![json!({"role":"user","content":"hi"}), json!({"role":"tool","tool_call_id":"1","content":"ok"})];
-        let p = build(None, "", "", &messages, &[tool()]).unwrap();
+        let p = build(None, "", "", &messages, &[tool()], &Map::new()).unwrap();
         assert!(p.text.contains("<tools>"));
         assert!(p.text.contains("<tool_response>\nok\n</tool_response>"));
         assert!(p.text.ends_with("<|im_start|>assistant\n"));
