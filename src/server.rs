@@ -25,6 +25,10 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/health", get(|| async { Json(json!({ "status": "ok" })) }))
         .route("/v1/engine/status", get(status))
         .route("/v1/engine/unload", post(unload))
+        .route("/v1/engine/search", get(search))
+        .route("/v1/engine/files", get(files))
+        .route("/v1/engine/pulls", get(pulls))
+        .route("/v1/engine/presets", get(presets))
         .merge(openai::routes())
         .merge(ollama::routes())
         // Agent conversations carry whole files.
@@ -51,6 +55,41 @@ async fn unload(State(engine): State<AppState>, body: Option<Json<Value>>) -> Js
     let model = body.as_ref().and_then(|b| b["model"].as_str());
     engine.unload(model);
     Json(json!({ "ok": true }))
+}
+
+#[derive(serde::Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    repo: String,
+}
+
+/// Hugging Face GGUF repositories matching `q`.
+async fn search(axum::extract::Query(query): axum::extract::Query<SearchQuery>) -> Response {
+    match crate::hub::search(&query.q, query.limit.unwrap_or(20).min(100)).await {
+        Ok(list) => Json(json!({ "models": list })).into_response(),
+        Err(e) => error(StatusCode::BAD_GATEWAY, format!("{e:#}")),
+    }
+}
+
+/// The GGUF files (one entry per quantization) in a Hugging Face repository.
+async fn files(axum::extract::Query(query): axum::extract::Query<SearchQuery>) -> Response {
+    match crate::hub::repo_files(&query.repo).await {
+        Ok(list) => Json(json!({ "repo": query.repo, "files": list })).into_response(),
+        Err(e) => error(StatusCode::BAD_GATEWAY, format!("{e:#}")),
+    }
+}
+
+async fn pulls() -> Json<Value> {
+    let list: Vec<crate::hub::PullStatus> = crate::hub::pulls().lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+    Json(json!({ "pulls": list }))
+}
+
+async fn presets() -> Json<Value> {
+    Json(json!({ "presets": crate::registry::load_presets(), "models_dir": crate::registry::joy_models_dir() }))
 }
 
 pub fn error(code: StatusCode, message: impl Into<String>) -> Response {
@@ -117,6 +156,50 @@ pub fn stop_list(value: &Value) -> Vec<String> {
         Value::String(one) => vec![one.clone()],
         Value::Array(list) => list.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
         _ => Vec::new(),
+    }
+}
+
+/// Defaults for a model: the engine's, then its preset's or Modelfile's options.
+pub fn base_sampling(engine: &Engine, model: &str) -> Sampling {
+    let mut s = Sampling { max_tokens: Some(DEFAULT_MAX_TOKENS), ..Default::default() };
+    if let Some(preset) = engine.find(model).and_then(|e| e.preset) {
+        apply_options(&mut s, &Value::Object(preset.options));
+    }
+    s
+}
+
+/// Ollama-style options (also used by presets): only the keys present change.
+pub fn apply_options(s: &mut Sampling, options: &Value) {
+    let f = |key: &str| options[key].as_f64().map(|v| v as f32);
+    if let Some(v) = f("temperature") {
+        s.temperature = v;
+    }
+    if let Some(v) = f("top_p") {
+        s.top_p = v;
+    }
+    if let Some(v) = options["top_k"].as_i64() {
+        s.top_k = v as i32;
+    }
+    if let Some(v) = f("min_p") {
+        s.min_p = v;
+    }
+    if let Some(v) = f("repeat_penalty") {
+        s.repeat_penalty = v;
+    }
+    if let Some(v) = f("presence_penalty") {
+        s.presence_penalty = v;
+    }
+    match options["num_predict"].as_i64() {
+        Some(n) if n >= 0 => s.max_tokens = Some(n as usize),
+        Some(_) => s.max_tokens = None,
+        None => {}
+    }
+    if let Some(seed) = options["seed"].as_u64() {
+        s.seed = seed as u32;
+    }
+    let stop = stop_list(&options["stop"]);
+    if !stop.is_empty() {
+        s.stop = stop;
     }
 }
 

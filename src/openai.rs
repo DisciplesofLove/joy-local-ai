@@ -2,8 +2,9 @@
 //! text completions, embeddings and the model list.
 
 use crate::engine::{ChatInput, EmbedJob, OutputFormat, Sampling};
+
 use crate::registry;
-use crate::server::{error, format_of, now, parse_keep_alive, stop_list, AppState, ChatRun, ChatSpec, Out, Usage, DEFAULT_MAX_TOKENS};
+use crate::server::{base_sampling, error, format_of, now, parse_keep_alive, stop_list, AppState, ChatRun, ChatSpec, Out, Usage};
 use crate::tools::ParsedCall;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -33,8 +34,8 @@ async fn models(State(engine): State<AppState>) -> Json<Value> {
     Json(json!({ "object": "list", "data": data }))
 }
 
-fn sampling(body: &Value) -> Sampling {
-    let mut s = Sampling::default();
+fn sampling(engine: &AppState, model: &str, body: &Value) -> Sampling {
+    let mut s = base_sampling(engine, model);
     let f = |key: &str| body[key].as_f64().map(|v| v as f32);
     if let Some(v) = f("temperature") {
         s.temperature = v;
@@ -54,9 +55,16 @@ fn sampling(body: &Value) -> Sampling {
     if let Some(v) = f("repeat_penalty") {
         s.repeat_penalty = v;
     }
-    s.max_tokens = Some(body["max_completion_tokens"].as_u64().or(body["max_tokens"].as_u64()).map_or(DEFAULT_MAX_TOKENS, |v| v as usize));
-    s.seed = body["seed"].as_u64().unwrap_or(0) as u32;
-    s.stop = stop_list(&body["stop"]);
+    if let Some(n) = body["max_completion_tokens"].as_u64().or(body["max_tokens"].as_u64()) {
+        s.max_tokens = Some(n as usize);
+    }
+    if let Some(seed) = body["seed"].as_u64() {
+        s.seed = seed as u32;
+    }
+    let stop = stop_list(&body["stop"]);
+    if !stop.is_empty() {
+        s.stop = stop;
+    }
     s
 }
 
@@ -106,13 +114,14 @@ async fn chat(State(engine): State<AppState>, Json(body): Json<Value>) -> Respon
     };
     let tools: Vec<Value> = if body["tool_choice"] == "none" { Vec::new() } else { body["tools"].as_array().cloned().unwrap_or_default() };
     let template_vars: Map<String, Value> = body["chat_template_kwargs"].as_object().cloned().unwrap_or_default();
+    let model_name = model.clone();
     let spec = ChatSpec {
         model,
         input: ChatInput::Messages(messages),
         tools,
         format: response_format(&body),
         template_vars,
-        sampling: sampling(&body),
+        sampling: sampling(&engine, &model_name, &body),
         keep_alive: parse_keep_alive(&body["keep_alive"]),
     };
     let run = match ChatRun::start(&engine, spec).await {
@@ -202,13 +211,14 @@ async fn completions(State(engine): State<AppState>, Json(body): Json<Value>) ->
         Value::Array(list) => list.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(""),
         _ => return error(StatusCode::BAD_REQUEST, "\"prompt\" is required."),
     };
+    let model_name = model.clone();
     let spec = ChatSpec {
         model,
         input: ChatInput::Raw(prompt),
         tools: Vec::new(),
         format: response_format(&body),
         template_vars: Map::new(),
-        sampling: sampling(&body),
+        sampling: sampling(&engine, &model_name, &body),
         keep_alive: parse_keep_alive(&body["keep_alive"]),
     };
     let run = match ChatRun::start(&engine, spec).await {

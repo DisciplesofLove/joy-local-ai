@@ -3,6 +3,7 @@
 //! enforced by grammar, so small local models still produce valid tool calls.
 
 pub mod engine;
+pub mod hub;
 pub mod ollama;
 pub mod openai;
 pub mod prompt;

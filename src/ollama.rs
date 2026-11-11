@@ -4,8 +4,9 @@
 
 use crate::engine::{ChatInput, Sampling};
 use crate::openai::{embed_inputs, run_embed};
-use crate::registry::{self, ModelEntry};
-use crate::server::{error, format_of, now, parse_keep_alive, rfc3339, stop_list, AppState, ChatRun, ChatSpec, Out, Usage, DEFAULT_MAX_TOKENS};
+use crate::hub;
+use crate::registry::{self, ModelEntry, Preset};
+use crate::server::{apply_options, base_sampling, error, format_of, now, parse_keep_alive, rfc3339, AppState, ChatRun, ChatSpec, Out, Usage};
 use crate::tools::ParsedCall;
 use axum::body::Body;
 use axum::extract::State;
@@ -27,6 +28,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/generate", post(generate))
         .route("/api/embed", post(embed))
         .route("/api/embeddings", post(embeddings_legacy))
+        .route("/api/pull", post(pull))
+        .route("/api/delete", axum::routing::delete(delete).post(delete))
+        .route("/api/copy", post(copy))
+        .route("/api/create", post(create))
 }
 
 /// Size class and quantization guessed from the model's name and file.
@@ -92,34 +97,9 @@ async fn show(State(engine): State<AppState>, Json(body): Json<Value>) -> Respon
 }
 
 /// Ollama's `options` object.
-fn sampling(options: &Value) -> Sampling {
-    let mut s = Sampling::default();
-    let f = |key: &str| options[key].as_f64().map(|v| v as f32);
-    if let Some(v) = f("temperature") {
-        s.temperature = v;
-    }
-    if let Some(v) = f("top_p") {
-        s.top_p = v;
-    }
-    if let Some(v) = options["top_k"].as_i64() {
-        s.top_k = v as i32;
-    }
-    if let Some(v) = f("min_p") {
-        s.min_p = v;
-    }
-    if let Some(v) = f("repeat_penalty") {
-        s.repeat_penalty = v;
-    }
-    if let Some(v) = f("presence_penalty") {
-        s.presence_penalty = v;
-    }
-    s.max_tokens = Some(match options["num_predict"].as_i64() {
-        Some(n) if n >= 0 => n as usize,
-        Some(_) => usize::MAX,
-        None => DEFAULT_MAX_TOKENS,
-    });
-    s.seed = options["seed"].as_u64().unwrap_or(0) as u32;
-    s.stop = stop_list(&options["stop"]);
+fn sampling(engine: &AppState, model: &str, options: &Value) -> Sampling {
+    let mut s = base_sampling(engine, model);
+    apply_options(&mut s, options);
     s
 }
 
@@ -284,13 +264,14 @@ async fn chat(State(engine): State<AppState>, Json(body): Json<Value>) -> Respon
     if messages.is_empty() {
         return load_only(&engine, model, &body, true).await;
     }
+    let sampling = sampling(&engine, &model, &body["options"]);
     let spec = ChatSpec {
         model,
         input: ChatInput::Messages(to_openai_messages(&messages)),
         tools: body["tools"].as_array().cloned().unwrap_or_default(),
         format: format_of(&body["format"]),
         template_vars: template_vars(&body),
-        sampling: sampling(&body["options"]),
+        sampling,
         keep_alive: parse_keep_alive(&body["keep_alive"]),
     };
     match ChatRun::start(&engine, spec).await {
@@ -318,13 +299,14 @@ async fn generate(State(engine): State<AppState>, Json(body): Json<Value>) -> Re
         messages.push(json!({ "role": "user", "content": prompt }));
         ChatInput::Messages(messages)
     };
+    let sampling = sampling(&engine, &model, &body["options"]);
     let spec = ChatSpec {
         model,
         input,
         tools: Vec::new(),
         format: format_of(&body["format"]),
         template_vars: template_vars(&body),
-        sampling: sampling(&body["options"]),
+        sampling,
         keep_alive: parse_keep_alive(&body["keep_alive"]),
     };
     match ChatRun::start(&engine, spec).await {
@@ -364,10 +346,157 @@ async fn embeddings_legacy(State(engine): State<AppState>, Json(body): Json<Valu
     }
 }
 
+/// `/api/pull`: Ollama library names and `hf.co/owner/repo[:quant]`. The
+/// download carries on if the client goes away.
+async fn pull(State(engine): State<AppState>, Json(body): Json<Value>) -> Response {
+    let Some(name) = body["model"].as_str().or(body["name"].as_str()).map(String::from) else {
+        return error(StatusCode::BAD_REQUEST, "model is required");
+    };
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let dirs = engine.config.extra_dirs.clone();
+    tokio::spawn(async move {
+        let progress_tx = tx.clone();
+        let progress = move |s: hub::PullStatus| {
+            let mut line = json!({ "status": s.status });
+            if s.total > 0 && !s.done {
+                line["total"] = json!(s.total);
+                line["completed"] = json!(s.completed);
+            }
+            let _ = progress_tx.send(line);
+        };
+        match hub::pull(&name, &dirs, &progress).await {
+            Ok(_) => {}
+            Err(e) => {
+                let _ = tx.send(json!({ "error": format!("{e:#}") }));
+            }
+        }
+    });
+    let lines = tokio_stream_from(rx);
+    if body["stream"].as_bool().unwrap_or(true) {
+        return ndjson(lines.map(|v| v.to_string()));
+    }
+    let all: Vec<Value> = lines.collect().await;
+    match all.iter().find(|v| v["error"].is_string()) {
+        Some(e) => error(StatusCode::BAD_REQUEST, e["error"].as_str().unwrap_or_default()),
+        None => Json(json!({ "status": "success" })).into_response(),
+    }
+}
+
+fn tokio_stream_from<T: Send + 'static>(mut rx: tokio::sync::mpsc::UnboundedReceiver<T>) -> impl futures_util::Stream<Item = T> + Send {
+    stream::poll_fn(move |cx| rx.poll_recv(cx))
+}
+
+async fn delete(State(engine): State<AppState>, Json(body): Json<Value>) -> Response {
+    let name = body["model"].as_str().or(body["name"].as_str()).unwrap_or_default();
+    let Some(entry) = engine.find(name) else {
+        return error(StatusCode::NOT_FOUND, format!("model '{name}' not found"));
+    };
+    engine.unload(Some(&entry.name));
+    match hub::delete(&entry) {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(e) => error(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    }
+}
+
+async fn copy(State(engine): State<AppState>, Json(body): Json<Value>) -> Response {
+    let (Some(source), Some(destination)) = (body["source"].as_str(), body["destination"].as_str()) else {
+        return error(StatusCode::BAD_REQUEST, "source and destination are required");
+    };
+    let preset = Preset { from: source.to_string(), ..Default::default() };
+    match hub::create_preset(destination, preset, &engine.config.extra_dirs) {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(e) => error(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    }
+}
+
+/// Reads `FROM`, `SYSTEM`, `PARAMETER` and `ADAPTER` lines of a Modelfile.
+pub fn parse_modelfile(text: &str) -> Preset {
+    let mut preset = Preset::default();
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        let line = line.trim();
+        let (word, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let rest = rest.trim();
+        match word.to_ascii_uppercase().as_str() {
+            "FROM" => preset.from = rest.to_string(),
+            "ADAPTER" => preset.adapter = Some(rest.into()),
+            "SYSTEM" => {
+                // Triple-quoted blocks may span lines.
+                let mut value = rest.to_string();
+                if let Some(start) = value.strip_prefix("\"\"\"") {
+                    value = start.to_string();
+                    while !value.contains("\"\"\"") {
+                        match lines.next() {
+                            Some(next) => {
+                                value.push('\n');
+                                value.push_str(next);
+                            }
+                            None => break,
+                        }
+                    }
+                    value = value.split("\"\"\"").next().unwrap_or_default().to_string();
+                }
+                preset.system = Some(value.trim().trim_matches('"').to_string());
+            }
+            "PARAMETER" => {
+                if let Some((key, value)) = rest.split_once(char::is_whitespace) {
+                    let value = value.trim().trim_matches('"');
+                    let parsed = value.parse::<f64>().map(|n| json!(n)).unwrap_or(json!(value));
+                    if key == "stop" {
+                        let list = preset.options.entry("stop").or_insert(json!([]));
+                        if let Some(a) = list.as_array_mut() {
+                            a.push(json!(value));
+                        }
+                    } else {
+                        preset.options.insert(key.to_string(), parsed);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    preset
+}
+
+/// `/api/create`: a preset from `from` + `system` + `parameters`, or from a Modelfile.
+async fn create(State(engine): State<AppState>, Json(body): Json<Value>) -> Response {
+    let Some(name) = body["model"].as_str().or(body["name"].as_str()) else {
+        return error(StatusCode::BAD_REQUEST, "model is required");
+    };
+    let mut preset = body["modelfile"].as_str().map(parse_modelfile).unwrap_or_default();
+    if let Some(from) = body["from"].as_str() {
+        preset.from = from.to_string();
+    }
+    if let Some(system) = body["system"].as_str() {
+        preset.system = Some(system.to_string());
+    }
+    if let Some(options) = body["parameters"].as_object() {
+        preset.options.extend(options.clone());
+    }
+    if let Some(description) = body["description"].as_str() {
+        preset.description = Some(description.to_string());
+    }
+    let stream = body["stream"].as_bool().unwrap_or(true);
+    match hub::create_preset(name, preset, &engine.config.extra_dirs) {
+        Ok(()) if stream => ndjson(stream::iter(vec![json!({ "status": "success" }).to_string()])),
+        Ok(()) => Json(json!({ "status": "success" })).into_response(),
+        Err(e) => error(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn modelfile_lines() {
+        let p = parse_modelfile("FROM qwen2.5:14b\nSYSTEM \"\"\"You are\nJoy.\"\"\"\nPARAMETER temperature 0.2\nPARAMETER stop <|end|>\nPARAMETER stop </s>\n");
+        assert_eq!(p.from, "qwen2.5:14b");
+        assert_eq!(p.system.as_deref(), Some("You are\nJoy."));
+        assert_eq!(p.options["temperature"], 0.2);
+        assert_eq!(p.options["stop"], json!(["<|end|>", "</s>"]));
+    }
 
     #[test]
     fn details_from_names() {
@@ -379,6 +508,7 @@ mod tests {
             source: "ollama",
             modified: 0,
             digest: None,
+            preset: None,
         };
         let d = details(&m);
         assert_eq!(d["parameter_size"], "30B");

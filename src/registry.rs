@@ -1,28 +1,107 @@
-//! Finds models on disk: GGUF files in Joy's own models folder and any extra
-//! folders, plus every model already pulled into Ollama (its blobs are plain
-//! GGUF files, so nothing has to be downloaded twice).
+//! Finds models on disk: GGUF files in Joy's models folder (including ones the
+//! engine pulled), any extra folders, every model already pulled into Ollama
+//! (its blobs are plain GGUF files, so nothing is downloaded twice), and
+//! presets: named variants of a model with their own system prompt, settings
+//! or LoRA adapter, like Ollama's Modelfiles.
 
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+/// Defaults a preset (or an Ollama model's own Modelfile) lays over a model.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preset {
+    /// The model this preset is based on (for presets the user created).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub from: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
+    /// Ollama-style options: temperature, top_p, top_k, num_predict, stop...
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub options: Map<String, Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelEntry {
     /// The id clients send, such as `qwen3-coder:30b` or `my-model`.
     pub name: String,
     pub path: PathBuf,
-    /// A LoRA adapter applied on load (from an Ollama `ADAPTER` line or a
-    /// `<model>.lora.gguf` file beside a GGUF).
+    /// A LoRA adapter applied on load (an Ollama `ADAPTER` layer, a
+    /// `<model>.lora.gguf` file beside a GGUF, or a preset's adapter).
     pub adapter: Option<PathBuf>,
     pub size: u64,
+    /// `joy` (pulled by the engine), `gguf` (a file you added), `ollama`, or `preset`.
     pub source: &'static str,
     /// Unix seconds.
     pub modified: u64,
-    /// Ollama's sha256 digest of the weights.
+    /// sha256 of the weights, where known.
     pub digest: Option<String>,
+    pub preset: Option<Preset>,
 }
 
-pub fn joy_models_dir() -> Option<PathBuf> {
+impl ModelEntry {
+    /// What a loaded copy is keyed by: presets of one model share its weights.
+    pub fn key(&self) -> String {
+        format!("{}|{}", self.path.display(), self.adapter.as_ref().map(|a| a.display().to_string()).unwrap_or_default())
+    }
+}
+
+/// Sidecar written next to each model the engine downloads.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sidecar {
+    pub name: String,
+    pub source: String,
+    pub digest: Option<String>,
+    #[serde(flatten)]
+    pub preset: Preset,
+}
+
+pub fn sidecar_path(model: &Path) -> PathBuf {
+    let mut name = model.file_name().unwrap_or_default().to_os_string();
+    name.push(".joy.json");
+    model.with_file_name(name)
+}
+
+fn legacy_models_dir() -> Option<PathBuf> {
     dirs::data_dir().map(|d| d.join("joycreate-rust").join("models"))
+}
+
+/// Where pulled models go: `JOY_ENGINE_MODELS_DIR`, else `D:\JoyModels` when
+/// there is a D: drive, else the app's data folder.
+pub fn joy_models_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("JOY_ENGINE_MODELS_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+    if cfg!(windows) && Path::new("D:\\").exists() {
+        return Some(PathBuf::from("D:\\JoyModels"));
+    }
+    legacy_models_dir()
+}
+
+pub fn presets_file() -> Option<PathBuf> {
+    joy_models_dir().map(|d| d.join("presets.json"))
+}
+
+pub fn load_presets() -> BTreeMap<String, Preset> {
+    presets_file()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_presets(presets: &BTreeMap<String, Preset>) -> std::io::Result<()> {
+    let Some(path) = presets_file() else { return Ok(()) };
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, serde_json::to_string_pretty(presets).unwrap_or_default())
 }
 
 fn ollama_dir() -> Option<PathBuf> {
@@ -32,10 +111,14 @@ fn ollama_dir() -> Option<PathBuf> {
     }
 }
 
-/// Every model this engine can serve, Joy's own files first.
+/// Every model this engine can serve: Joy's own files first, then Ollama's,
+/// then presets.
 pub fn discover(extra_dirs: &[PathBuf]) -> Vec<ModelEntry> {
     let mut out = Vec::new();
     let mut dirs: Vec<PathBuf> = joy_models_dir().into_iter().collect();
+    if let Some(legacy) = legacy_models_dir().filter(|l| !dirs.contains(l)) {
+        dirs.push(legacy);
+    }
     dirs.extend(extra_dirs.iter().cloned());
     for dir in dirs {
         scan_gguf_dir(&dir, &mut out, 0);
@@ -45,21 +128,43 @@ pub fn discover(extra_dirs: &[PathBuf]) -> Vec<ModelEntry> {
     }
     let mut seen = std::collections::HashSet::new();
     out.retain(|m| seen.insert(m.name.clone()));
+    for (name, preset) in load_presets() {
+        if seen.contains(&name) {
+            continue;
+        }
+        if let Some(base) = lookup(&out, &preset.from) {
+            let mut entry = base.clone();
+            // The preset's own settings win over its base model's.
+            let mut merged = base.preset.clone().unwrap_or_default();
+            merged.from = preset.from.clone();
+            if preset.system.is_some() {
+                merged.system = preset.system.clone();
+            }
+            merged.options.extend(preset.options.clone());
+            if preset.adapter.is_some() {
+                entry.adapter = preset.adapter.clone();
+            }
+            merged.description = preset.description.clone();
+            entry.name = name;
+            entry.source = "preset";
+            entry.preset = Some(merged);
+            out.push(entry);
+        }
+    }
     out
 }
 
-pub fn find(name: &str, extra_dirs: &[PathBuf]) -> Option<ModelEntry> {
-    let all = discover(extra_dirs);
+fn lookup<'a>(all: &'a [ModelEntry], name: &str) -> Option<&'a ModelEntry> {
     let wanted = name.trim();
     all.iter()
         .find(|m| m.name == wanted)
-        .or_else(|| {
-            // `qwen3-coder` means `qwen3-coder:latest`, as in Ollama.
-            let with_latest = format!("{wanted}:latest");
-            all.iter().find(|m| m.name == with_latest)
-        })
+        // `qwen3-coder` means `qwen3-coder:latest`, as in Ollama.
+        .or_else(|| all.iter().find(|m| m.name == format!("{wanted}:latest")))
         .or_else(|| all.iter().find(|m| m.name.eq_ignore_ascii_case(wanted)))
-        .cloned()
+}
+
+pub fn find(name: &str, extra_dirs: &[PathBuf]) -> Option<ModelEntry> {
+    lookup(&discover(extra_dirs), name).cloned()
 }
 
 fn scan_gguf_dir(dir: &Path, out: &mut Vec<ModelEntry>, depth: usize) {
@@ -69,7 +174,7 @@ fn scan_gguf_dir(dir: &Path, out: &mut Vec<ModelEntry>, depth: usize) {
     for entry in entries {
         let path = entry.path();
         if path.is_dir() {
-            if depth < 3 {
+            if depth < 5 {
                 scan_gguf_dir(&path, out, depth + 1);
             }
             continue;
@@ -85,21 +190,44 @@ fn scan_gguf_dir(dir: &Path, out: &mut Vec<ModelEntry>, depth: usize) {
             }
         }
         let stem = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
-        let name = match stem.find("-00001-of-") {
-            Some(i) => stem[..i].to_string(),
-            None => stem.clone(),
+        let sidecar: Option<Sidecar> = std::fs::read_to_string(sidecar_path(&path)).ok().and_then(|t| serde_json::from_str(&t).ok());
+        let name = match &sidecar {
+            Some(s) if !s.name.is_empty() => s.name.clone(),
+            _ => match stem.find("-00001-of-") {
+                Some(i) => stem[..i].to_string(),
+                None => stem.clone(),
+            },
         };
-        let adapter = path.with_file_name(format!("{stem}.lora.gguf"));
+        let lora = path.with_file_name(format!("{stem}.lora.gguf"));
+        let preset = sidecar.as_ref().map(|s| s.preset.clone()).filter(|p| *p != Preset::default());
         out.push(ModelEntry {
             name,
-            size: entry.metadata().map(|m| m.len()).unwrap_or(0),
-            adapter: adapter.exists().then_some(adapter),
+            size: shard_size(&path),
+            adapter: preset.as_ref().and_then(|p| p.adapter.clone()).or(lora.exists().then_some(lora)),
             modified: modified(&path),
+            source: if sidecar.is_some() { "joy" } else { "gguf" },
+            digest: sidecar.and_then(|s| s.digest),
+            preset,
             path,
-            source: "gguf",
-            digest: None,
         });
     }
+}
+
+/// Total size of a model, all shards included.
+fn shard_size(first: &Path) -> u64 {
+    let file = first.file_name().unwrap_or_default().to_string_lossy().to_string();
+    let len = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let Some(i) = file.find("-00001-of-") else { return len(first) };
+    let prefix = &file[..i];
+    std::fs::read_dir(first.parent().unwrap_or(Path::new(".")))
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(prefix) && e.file_name().to_string_lossy().contains("-of-"))
+                .map(|e| len(&e.path()))
+                .sum()
+        })
+        .unwrap_or_else(|_| len(first))
 }
 
 /// Ollama keeps `manifests/<host>/<namespace>/<model>/<tag>` JSON files that
@@ -156,6 +284,13 @@ fn ollama_entry(manifest: &Path, blobs: &Path, name: String) -> Option<ModelEntr
     if !is_gguf(&path) {
         return None;
     }
+    // The model's own Modelfile: SYSTEM and PARAMETER lines.
+    let small = |media: &str| blob(media).filter(|(_, s)| *s < 1_000_000).and_then(|(p, _)| std::fs::read_to_string(p).ok());
+    let preset = Preset {
+        system: small("application/vnd.ollama.image.system").filter(|s| !s.trim().is_empty()),
+        options: small("application/vnd.ollama.image.params").and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default(),
+        ..Default::default()
+    };
     Some(ModelEntry {
         name,
         path,
@@ -164,6 +299,7 @@ fn ollama_entry(manifest: &Path, blobs: &Path, name: String) -> Option<ModelEntr
         source: "ollama",
         modified: modified(manifest),
         digest: value["config"]["digest"].as_str().map(|d| d.trim_start_matches("sha256:").to_string()),
+        preset: (preset != Preset::default()).then_some(preset),
     })
 }
 
@@ -186,7 +322,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_ollama_manifests_and_skips_cloud_models() {
+    fn reads_ollama_manifests_system_and_params() {
         let dir = std::env::temp_dir().join(format!("joy-engine-reg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = dir.join("manifests/registry.ollama.ai/library");
@@ -194,9 +330,13 @@ mod tests {
         std::fs::create_dir_all(lib.join("cloudy")).unwrap();
         std::fs::create_dir_all(dir.join("blobs")).unwrap();
         std::fs::write(dir.join("blobs/sha256-abc"), b"GGUF....").unwrap();
+        std::fs::write(dir.join("blobs/sha256-sys"), b"You are KJV.").unwrap();
+        std::fs::write(dir.join("blobs/sha256-par"), br#"{"temperature":0.2,"stop":["<|x|>"]}"#).unwrap();
         std::fs::write(
             lib.join("tiny/1b"),
-            r#"{"layers":[{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:abc","size":8}]}"#,
+            r#"{"layers":[{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:abc","size":8},
+            {"mediaType":"application/vnd.ollama.image.system","digest":"sha256:sys","size":12},
+            {"mediaType":"application/vnd.ollama.image.params","digest":"sha256:par","size":40}]}"#,
         )
         .unwrap();
         std::fs::write(lib.join("cloudy/cloud"), r#"{"layers":[]}"#).unwrap();
@@ -204,7 +344,24 @@ mod tests {
         scan_ollama(&dir, &mut out);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].name, "tiny:1b");
-        assert_eq!(out[0].source, "ollama");
+        let preset = out[0].preset.as_ref().unwrap();
+        assert_eq!(preset.system.as_deref(), Some("You are KJV."));
+        assert_eq!(preset.options["temperature"], 0.2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidecar_names_a_pulled_model() {
+        let dir = std::env::temp_dir().join(format!("joy-engine-side-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Qwen2.5-0.5B-Instruct-Q4_K_M.gguf");
+        std::fs::write(&file, b"GGUF").unwrap();
+        std::fs::write(sidecar_path(&file), r#"{"name":"hf.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF:Q4_K_M","source":"hf"}"#).unwrap();
+        let mut out = Vec::new();
+        scan_gguf_dir(&dir, &mut out, 0);
+        assert_eq!(out[0].name, "hf.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF:Q4_K_M");
+        assert_eq!(out[0].source, "joy");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

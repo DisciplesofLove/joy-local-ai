@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "joy-engine"
 version = "0.1.0"
 edition = "2021"
@@ -30,6 +30,8 @@ minijinja = { version = "2", features = ["loop_controls", "json", "builtins"] }
 minijinja-contrib = { version = "2", features = ["pycompat"] }
 dirs = "6"
 regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "stream", "json", "http2"] }
+sha2 = "0.10"
 
 [profile.release]
 debug = false

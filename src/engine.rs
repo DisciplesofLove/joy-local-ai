@@ -263,16 +263,18 @@ impl Engine {
             work.fail(message);
             return;
         };
+        let key = entry.key();
+        let work = apply_preset(&entry, work);
         let mut workers = lock(&self.shared.workers);
         let mut work = Some(work);
-        if let Some(handle) = workers.get_mut(&entry.name) {
+        if let Some(handle) = workers.get_mut(&key) {
             handle.last_used = Instant::now();
             match handle.tx.send(work.take().unwrap()) {
                 Ok(()) => return,
                 // The worker exited between our lookup and the send.
                 Err(mpsc::SendError(back)) => {
                     work = Some(back);
-                    workers.remove(&entry.name);
+                    workers.remove(&key);
                 }
             }
         }
@@ -297,7 +299,7 @@ impl Engine {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         let _ = tx.send(work.take().unwrap());
-        workers.insert(entry.name.clone(), Handle { tx, id, last_used: Instant::now() });
+        workers.insert(key.clone(), Handle { tx, id, last_used: Instant::now() });
         drop(workers);
         let (backend, shared, config) = (self.backend.clone(), self.shared.clone(), self.config.clone());
         let spawned = std::thread::Builder::new()
@@ -313,7 +315,7 @@ impl Engine {
         let mut workers = lock(&self.shared.workers);
         match name {
             Some(name) => {
-                let key = self.find(name).map(|e| e.name).unwrap_or_else(|| name.to_string());
+                let key = self.find(name).map(|e| e.key()).unwrap_or_else(|| name.to_string());
                 workers.remove(&key);
             }
             None => workers.clear(),
@@ -327,17 +329,35 @@ impl Engine {
     }
 }
 
+/// A preset's (or an Ollama Modelfile's) system prompt goes first when the
+/// conversation has none of its own.
+fn apply_preset(entry: &ModelEntry, work: Work) -> Work {
+    let Some(system) = entry.preset.as_ref().and_then(|p| p.system.clone()) else { return work };
+    match work {
+        Work::Chat(mut job) => {
+            if let ChatInput::Messages(messages) = &mut job.input {
+                if !messages.iter().any(|m| m["role"] == "system") {
+                    messages.insert(0, serde_json::json!({ "role": "system", "content": system }));
+                }
+            }
+            Work::Chat(job)
+        }
+        other => other,
+    }
+}
+
 /// Architectures that only make embeddings (no chat).
 const ENCODER_ONLY: &[&str] = &["bert", "nomic-bert", "nomic-bert-moe", "jina-bert-v2", "jina-bert-v3", "modern-bert", "neo-bert", "eurobert", "t5encoder"];
 
 fn worker(backend: Arc<LlamaBackend>, config: EngineConfig, entry: ModelEntry, rx: mpsc::Receiver<Work>, shared: Arc<Shared>, id: u64) {
+    let key = entry.key();
     let set = |f: &dyn Fn(&mut LoadedModel)| {
-        if let Some(s) = lock(&shared.status).get_mut(&entry.name) {
+        if let Some(s) = lock(&shared.status).get_mut(&key) {
             f(s);
         }
     };
     lock(&shared.status).insert(
-        entry.name.clone(),
+        key.clone(),
         LoadedModel {
             name: entry.name.clone(),
             path: entry.path.clone(),
@@ -362,7 +382,7 @@ fn worker(backend: Arc<LlamaBackend>, config: EngineConfig, entry: ModelEntry, r
         Err(error) => {
             let message = format!("Couldn't load {}: {error:#}", entry.name);
             eprintln!("joy-engine: {message}");
-            retire(&shared, &entry.name, id);
+            retire(&shared, &key, id);
             while let Ok(work) = rx.try_recv() {
                 work.fail(message.clone());
             }
@@ -404,7 +424,7 @@ fn worker(backend: Arc<LlamaBackend>, config: EngineConfig, entry: ModelEntry, r
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {
                 // Leave the table first so no new work is sent, then finish what's queued.
-                retire(&shared, &entry.name, id);
+                retire(&shared, &key, id);
                 retired = true;
                 match rx.try_recv() {
                     Ok(work) => work,
@@ -485,18 +505,18 @@ fn worker(backend: Arc<LlamaBackend>, config: EngineConfig, entry: ModelEntry, r
             continue;
         }
         if keep_alive.is_zero() {
-            retire(&shared, &entry.name, id);
+            retire(&shared, &key, id);
             retired = true;
         }
     }
     if !retired {
-        retire(&shared, &entry.name, id);
+        retire(&shared, &key, id);
     }
     drop(chat_ctx);
     drop(embed_ctx);
     drop(adapter);
     drop(model);
-    lock(&shared.status).remove(&entry.name);
+    lock(&shared.status).remove(&key);
     eprintln!("joy-engine: unloaded {}", entry.name);
 }
 
