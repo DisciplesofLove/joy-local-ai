@@ -6,7 +6,7 @@ use crate::engine::{ChatInput, Sampling};
 use crate::openai::{embed_inputs, run_embed};
 use crate::hub;
 use crate::registry::{self, ModelEntry, Preset};
-use crate::server::{apply_options, base_sampling, error, format_of, now, parse_keep_alive, rfc3339, AppState, ChatRun, ChatSpec, Out, Usage};
+use crate::server::{apply_options, base_sampling, error, format_of, now, parse_keep_alive, rfc3339, AppState, ChatRun, ChatSpec, Out, Runner, Usage};
 use crate::tools::ParsedCall;
 use axum::body::Body;
 use axum::extract::State;
@@ -158,8 +158,8 @@ fn ndjson(stream: impl futures_util::Stream<Item = String> + Send + 'static) -> 
 }
 
 /// Drives a run as Ollama replies: `chat` puts text in `message`, `generate` in `response`.
-async fn reply(run: ChatRun, chat: bool, stream: bool) -> Response {
-    let model = run.model.clone();
+async fn reply(run: Runner, chat: bool, stream: bool) -> Response {
+    let model = run.model();
     let line = move |content: &str, thinking: &str, calls: Option<&[ParsedCall]>, done: Option<(&str, &Usage)>| -> Value {
         let mut v = json!({ "model": model, "created_at": rfc3339(now()), "done": done.is_some() });
         if chat {
@@ -207,6 +207,16 @@ async fn reply(run: ChatRun, chat: bool, stream: bool) -> Response {
                             Out::Calls(calls) => line("", "", Some(&calls), None),
                             Out::Done { finish, usage } => line("", "", None, Some((finish, &usage))),
                             Out::Error(message) => json!({ "error": message }),
+                            Out::ToolStart { name, arguments } => {
+                                let mut v = line("", "", None, None);
+                                v["joy_tool"] = json!({ "type": "call", "name": name, "arguments": arguments });
+                                v
+                            }
+                            Out::ToolResult { name, content, is_error } => {
+                                let mut v = line("", "", None, None);
+                                v["joy_tool"] = json!({ "type": "result", "name": name, "content": content, "is_error": is_error });
+                                v
+                            }
                         };
                         queue.push_back(v.to_string());
                     }
@@ -265,17 +275,20 @@ async fn chat(State(engine): State<AppState>, Json(body): Json<Value>) -> Respon
         return load_only(&engine, model, &body, true).await;
     }
     let sampling = sampling(&engine, &model, &body["options"]);
-    let spec = ChatSpec {
+    let (mcp, max_steps) = crate::agent::mcp_request(&body);
+    let spec = crate::agent::AgentSpec {
         model,
-        input: ChatInput::Messages(to_openai_messages(&messages)),
-        tools: body["tools"].as_array().cloned().unwrap_or_default(),
+        messages: to_openai_messages(&messages),
+        client_tools: body["tools"].as_array().cloned().unwrap_or_default(),
+        mcp,
         format: format_of(&body["format"]),
         template_vars: template_vars(&body),
         sampling,
         keep_alive: parse_keep_alive(&body["keep_alive"]),
+        max_steps,
     };
-    match ChatRun::start(&engine, spec).await {
-        Ok(run) => reply(run, true, body["stream"].as_bool().unwrap_or(true)).await,
+    match crate::agent::AgentRun::start(engine.clone(), spec).await {
+        Ok(run) => reply(Runner::Agent(run), true, body["stream"].as_bool().unwrap_or(true)).await,
         Err(response) => response,
     }
 }
@@ -310,7 +323,7 @@ async fn generate(State(engine): State<AppState>, Json(body): Json<Value>) -> Re
         keep_alive: parse_keep_alive(&body["keep_alive"]),
     };
     match ChatRun::start(&engine, spec).await {
-        Ok(run) => reply(run, false, body["stream"].as_bool().unwrap_or(true)).await,
+        Ok(run) => reply(Runner::Chat(run), false, body["stream"].as_bool().unwrap_or(true)).await,
         Err(response) => response,
     }
 }

@@ -4,7 +4,8 @@
 use crate::engine::{ChatInput, EmbedJob, OutputFormat, Sampling};
 
 use crate::registry;
-use crate::server::{base_sampling, error, format_of, now, parse_keep_alive, stop_list, AppState, ChatRun, ChatSpec, Out, Usage};
+use crate::agent::{AgentRun, AgentSpec};
+use crate::server::{base_sampling, Runner, error, format_of, now, parse_keep_alive, stop_list, AppState, ChatRun, ChatSpec, Out, Usage};
 use crate::tools::ParsedCall;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -114,28 +115,33 @@ async fn chat(State(engine): State<AppState>, Json(body): Json<Value>) -> Respon
     };
     let tools: Vec<Value> = if body["tool_choice"] == "none" { Vec::new() } else { body["tools"].as_array().cloned().unwrap_or_default() };
     let template_vars: Map<String, Value> = body["chat_template_kwargs"].as_object().cloned().unwrap_or_default();
-    let model_name = model.clone();
-    let spec = ChatSpec {
+    let (mcp, max_steps) = crate::agent::mcp_request(&body);
+    let spec = AgentSpec {
+        sampling: sampling(&engine, &model, &body),
         model,
-        input: ChatInput::Messages(messages),
-        tools,
+        messages,
+        client_tools: tools,
+        mcp,
         format: response_format(&body),
         template_vars,
-        sampling: sampling(&engine, &model_name, &body),
         keep_alive: parse_keep_alive(&body["keep_alive"]),
+        max_steps,
     };
-    let run = match ChatRun::start(&engine, spec).await {
-        Ok(run) => run,
+    let run = match AgentRun::start(engine.clone(), spec).await {
+        Ok(run) => Runner::Agent(run),
         Err(response) => return response,
     };
     let id = format!("chatcmpl-joy{}", now());
     if body["stream"].as_bool().unwrap_or(false) {
         return stream_chat(run, id, "chat.completion.chunk").into_response();
     }
-    let model = run.model.clone();
+    let model = run.model();
     match run.collect().await {
         Ok(c) => {
             let mut message = json!({ "role": "assistant", "content": c.content });
+            if !c.tool_events.is_empty() {
+                message["joy_tool_events"] = json!(c.tool_events);
+            }
             if !c.reasoning.is_empty() {
                 message["reasoning_content"] = json!(c.reasoning);
             }
@@ -155,8 +161,8 @@ async fn chat(State(engine): State<AppState>, Json(body): Json<Value>) -> Respon
 
 /// Server-sent events in OpenAI's chunk format. `object` is
 /// `chat.completion.chunk` or `text_completion`.
-fn stream_chat(run: ChatRun, id: String, object: &'static str) -> Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>> {
-    let model = run.model.clone();
+fn stream_chat(run: Runner, id: String, object: &'static str) -> Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>> {
+    let model = run.model();
     let chat = object != "text_completion";
     let chunk = move |delta: Value, finish: Option<&str>| -> String {
         let choice = if chat {
@@ -181,6 +187,9 @@ fn stream_chat(run: ChatRun, id: String, object: &'static str) -> Sse<impl futur
                             Out::Content(t) => queue.push_back(chunk(json!({ "content": t }), None)),
                             Out::Reasoning(t) => queue.push_back(chunk(json!({ "reasoning_content": t }), None)),
                             Out::Calls(calls) => queue.push_back(chunk(json!({ "tool_calls": tool_calls_json(&calls, true) }), None)),
+                            // Extension fields: OpenAI clients ignore them, Joy shows them.
+                            Out::ToolStart { name, arguments } => queue.push_back(chunk(json!({ "joy_tool": { "type": "call", "name": name, "arguments": arguments } }), None)),
+                            Out::ToolResult { name, content, is_error } => queue.push_back(chunk(json!({ "joy_tool": { "type": "result", "name": name, "content": content, "is_error": is_error } }), None)),
                             Out::Done { finish, usage } => {
                                 let mut last: Value = serde_json::from_str(&chunk(json!({}), Some(finish))).unwrap_or_default();
                                 last["usage"] = usage_json(&usage);
@@ -222,14 +231,14 @@ async fn completions(State(engine): State<AppState>, Json(body): Json<Value>) ->
         keep_alive: parse_keep_alive(&body["keep_alive"]),
     };
     let run = match ChatRun::start(&engine, spec).await {
-        Ok(run) => run,
+        Ok(run) => Runner::Chat(run),
         Err(response) => return response,
     };
     let id = format!("cmpl-joy{}", now());
     if body["stream"].as_bool().unwrap_or(false) {
         return stream_chat(run, id, "text_completion").into_response();
     }
-    let model = run.model.clone();
+    let model = run.model();
     match run.collect().await {
         Ok(c) => Json(json!({
             "id": id, "object": "text_completion", "created": now(), "model": model,

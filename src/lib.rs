@@ -2,8 +2,12 @@
 //! CPU elsewhere) behind an OpenAI-compatible API with native tool calling
 //! enforced by grammar, so small local models still produce valid tool calls.
 
+pub mod a2a;
+pub mod agent;
 pub mod engine;
 pub mod hub;
+pub mod mcp;
+pub mod mcp_server;
 pub mod ollama;
 pub mod openai;
 pub mod prompt;

@@ -203,6 +203,8 @@ pub struct Engine {
     pub config: EngineConfig,
     next_id: AtomicU64,
     pub started: Instant,
+    /// MCP servers the engine runs tools on.
+    pub mcp: crate::mcp::Hub,
 }
 
 pub fn debug() -> bool {
@@ -229,6 +231,7 @@ impl Engine {
             config,
             next_id: AtomicU64::new(1),
             started: Instant::now(),
+            mcp: crate::mcp::Hub::default(),
         }))
     }
 

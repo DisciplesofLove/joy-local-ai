@@ -1,6 +1,7 @@
-﻿//! joy-engine serve [--host 127.0.0.1] [--port 33090] [--ctx 32768] [--gpu-layers 999] [--models DIR]...
+//! joy-engine serve [--host 127.0.0.1] [--port 33090] [--ctx 32768] [--gpu-layers 999] [--models DIR]...
 //! joy-engine list
 //! joy-engine devices
+//! joy-engine mcp            (stdio MCP bridge to a running engine)
 
 use anyhow::{bail, Result};
 use joy_engine::engine::{Engine, EngineConfig};
@@ -31,6 +32,33 @@ fn main() -> Result<()> {
                 println!("{:<48} {:>8} MB  {:<6} {}", m.name, m.size / 1_048_576, m.source, m.path.display());
             }
             Ok(())
+        }
+        // stdio MCP for clients that only start programs: forwards to the running engine.
+        "mcp" => {
+            let runtime = tokio::runtime::Runtime::new()?;
+            runtime.block_on(async move {
+                use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+                let url = format!("http://{host}:{port}/mcp");
+                let client = reqwest::Client::new();
+                let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+                let mut stdout = tokio::io::stdout();
+                while let Some(line) = lines.next_line().await? {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let reply = match client.post(&url).header("content-type", "application/json").body(line.clone()).send().await {
+                        Ok(r) if r.status() == reqwest::StatusCode::ACCEPTED => continue,
+                        Ok(r) => r.text().await.unwrap_or_default(),
+                        Err(e) => {
+                            let id = serde_json::from_str::<serde_json::Value>(&line).ok().map(|v| v["id"].clone()).unwrap_or_default();
+                            serde_json::json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": format!("Joy Engine is not running at {url}: {e}") } }).to_string()
+                        }
+                    };
+                    stdout.write_all(format!("{}\n", reply.trim()).as_bytes()).await?;
+                    stdout.flush().await?;
+                }
+                Ok(())
+            })
         }
         "devices" => {
             let _backend = llama_cpp_2::llama_backend::LlamaBackend::init()?;

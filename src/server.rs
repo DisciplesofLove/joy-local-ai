@@ -31,6 +31,8 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/engine/presets", get(presets))
         .merge(openai::routes())
         .merge(ollama::routes())
+        .merge(crate::mcp_server::routes())
+        .merge(crate::a2a::routes())
         // Agent conversations carry whole files.
         .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
         .with_state(engine)
@@ -236,8 +238,40 @@ pub enum Out {
     Content(String),
     Reasoning(String),
     Calls(Vec<ParsedCall>),
+    /// The engine is running an MCP tool the model called.
+    ToolStart { name: String, arguments: Value },
+    ToolResult { name: String, content: String, is_error: bool },
     Done { finish: &'static str, usage: Usage },
     Error(String),
+}
+
+/// A plain chat request, or one where the engine runs MCP tools itself.
+pub enum Runner {
+    Chat(ChatRun),
+    Agent(crate::agent::AgentRun),
+}
+
+impl Runner {
+    pub fn model(&self) -> String {
+        match self {
+            Runner::Chat(r) => r.model.clone(),
+            Runner::Agent(r) => r.model.clone(),
+        }
+    }
+
+    pub async fn next(&mut self) -> Option<Vec<Out>> {
+        match self {
+            Runner::Chat(r) => r.next().await,
+            Runner::Agent(r) => r.next().await,
+        }
+    }
+
+    pub async fn collect(self) -> Result<Collected, String> {
+        match self {
+            Runner::Chat(r) => r.collect().await,
+            Runner::Agent(r) => r.collect().await,
+        }
+    }
 }
 
 /// One running chat request: engine events turned into reply text,
@@ -347,9 +381,11 @@ impl ChatRun {
                         c.usage = usage;
                     }
                     Out::Error(message) => return Err(message),
+                    Out::ToolStart { .. } | Out::ToolResult { .. } => {}
                 }
             }
         }
+        c.answer = c.content.clone();
         Ok(c)
     }
 }
@@ -361,6 +397,12 @@ pub struct Collected {
     pub calls: Vec<ParsedCall>,
     pub finish: &'static str,
     pub usage: Usage,
+    /// MCP tools the engine ran, in order.
+    pub tool_events: Vec<Value>,
+    /// The conversation after the engine's own tool steps.
+    pub messages: Vec<Value>,
+    /// The last step's text (all of content for a plain chat).
+    pub answer: String,
 }
 
 #[cfg(test)]
