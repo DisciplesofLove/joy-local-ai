@@ -56,7 +56,7 @@ async fn tags(State(engine): State<AppState>) -> Json<Value> {
     let found = tokio::task::spawn_blocking(move || registry::discover(&dirs)).await.unwrap_or_default();
     let models: Vec<Value> = found
         .iter()
-        .map(|m| json!({ "name": m.name, "model": m.name, "modified_at": rfc3339(m.modified), "size": m.size, "digest": digest(m), "details": details(m) }))
+        .map(|m| json!({ "name": m.name, "model": m.name, "modified_at": rfc3339(m.modified), "size": m.size, "digest": digest(m), "details": details(m), "joy_source": m.source }))
         .collect();
     Json(json!({ "models": models }))
 }
