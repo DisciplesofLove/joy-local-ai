@@ -1,4 +1,4 @@
-# Builds joy-engine.exe (llama.cpp + Vulkan) and copies it next to joycreate.exe.
+# Builds joy-engine.exe (llama.cpp + Vulkan) and copies it next to joycreate-rust.exe.
 #
 # Why a script: llama.cpp's Vulkan shader generator is a nested CMake project
 # whose MSBuild paths overflow Windows' 260-character limit, so this uses Ninja

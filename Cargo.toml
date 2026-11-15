@@ -7,7 +7,7 @@ description = "Joy Create's built-in local model engine: llama.cpp on Vulkan beh
 
 # Its own workspace: llama.cpp's MSBuild steps overflow Windows' 260-character
 # path limit inside the app's target folder, so build.ps1 builds this in a short
-# target folder and copies the binary next to joycreate.exe.
+# target folder and copies the binary next to joycreate-rust.exe.
 [workspace]
 
 [[bin]]
