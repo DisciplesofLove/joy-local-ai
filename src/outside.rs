@@ -43,7 +43,15 @@ static MODELS: RwLock<BTreeMap<String, Outside>> = RwLock::new(BTreeMap::new());
 /// PCs is on it, and nothing else should be able to point the engine at
 /// an address of its choosing.
 fn on_this_machine(base: &str) -> bool {
-    ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"].iter().any(|p| base.starts_with(p))
+    // Read as an address, not as text: "http://127.0.0.1:1@elsewhere/" starts
+    // like this machine and is somewhere else.
+    let Ok(url) = reqwest::Url::parse(base) else { return false };
+    let host = url.host_str().unwrap_or("");
+    let here = match host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => host.eq_ignore_ascii_case("localhost"),
+    };
+    url.scheme() == "http" && here && url.username().is_empty() && url.password().is_none()
 }
 
 /// Replaces the whole list. Gives back the names that were kept.
@@ -84,6 +92,16 @@ pub fn request(outside: &Outside, job: &ChatJob) -> Value {
     };
     let s = &job.sampling;
     let mut body = json!({ "model": outside.model, "messages": messages, "stream": true, "temperature": s.temperature, "top_p": s.top_p });
+    // Zero is "pick one" for the seed and "off" for the penalty.
+    if s.seed != 0 {
+        body["seed"] = json!(s.seed);
+    }
+    if s.presence_penalty != 0.0 {
+        body["presence_penalty"] = json!(s.presence_penalty);
+    }
+    if !job.template_vars.is_empty() {
+        body["chat_template_kwargs"] = json!(job.template_vars);
+    }
     if !job.tools.is_empty() {
         body["tools"] = json!(job.tools);
     }
@@ -160,16 +178,21 @@ impl Reading {
 
     /// What is left at the end: the tool calls, written the way the
     /// engine's own models write them, so the rest of the engine reads them.
-    pub fn end(&mut self) -> String {
+    /// A call whose details arrived cut short or garbled is an error with the
+    /// tool's name: a tool is never run with details nobody wrote.
+    pub fn end(&mut self) -> Result<String, String> {
         let mut out = self.close();
         for (name, arguments) in std::mem::take(&mut self.calls).into_values() {
             if name.is_empty() {
                 continue;
             }
-            let arguments: Value = serde_json::from_str(&arguments).unwrap_or_else(|_| Value::Object(Map::new()));
-            out.push_str(&format!("{}{}</tool_call>", crate::tools::TRIGGER, json!({ "name": name, "arguments": arguments })));
+            let arguments: Value = if arguments.trim().is_empty() { Value::Object(Map::new()) } else { serde_json::from_str(&arguments).map_err(|_| name.clone())? };
+            // "<" only ever sits inside a string here; written as an escape,
+            // a value that mentions "<tool_call>" can't be taken for one.
+            let call = json!({ "name": name, "arguments": arguments }).to_string().replace('<', "\\u003c");
+            out.push_str(&format!("{}{call}</tool_call>", crate::tools::TRIGGER));
         }
-        out
+        Ok(out)
     }
 }
 
@@ -181,13 +204,23 @@ fn refusal(status: u16, body: &str, place: &str) -> String {
 }
 
 /// Runs one chat on an outside model, sending the engine's usual events.
+/// When whoever asked has gone, the chat is dropped there and then, so the
+/// other side stops working on an answer nobody will read.
 pub async fn chat(outside: Outside, job: ChatJob) {
+    let asker = job.events.clone();
+    tokio::select! {
+        _ = asker.closed() => {}
+        _ = run(outside, job) => {}
+    }
+}
+
+async fn run(outside: Outside, job: ChatJob) {
     let place = if outside.place.is_empty() { "The outside model".to_string() } else { outside.place.clone() };
     let fail = |message: String| {
         let _ = job.events.send(Event::Error(message));
     };
     let began = Instant::now();
-    let client = match reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(20)).build() {
+    let client = match reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(20)).build() {
         Ok(c) => c,
         Err(e) => return fail(format!("Couldn't reach {place}: {e}")),
     };
@@ -243,14 +276,19 @@ pub async fn chat(outside: Outside, job: ChatJob) {
             Err(_) => return fail(format!("{place} gave an answer that wasn't understood.")),
         }
     }
-    let rest = reading.end();
+    let rest = match reading.end() {
+        Ok(rest) => rest,
+        Err(tool) if reading.finish.as_deref() == Some("length") => return fail(format!("{place} ran out of room part way through asking for \"{tool}\". Allow a longer answer and try again.")),
+        Err(tool) => return fail(format!("{place} asked for \"{tool}\" in a way that couldn't be read.")),
+    };
     if !rest.is_empty() {
         let _ = job.events.send(Event::Text(rest));
     }
     let finish = if reading.finish.as_deref() == Some("length") { "length" } else { "stop" };
     let seconds = began.elapsed().as_secs_f64();
     let completion_tokens = if reading.completion_tokens > 0 { reading.completion_tokens } else { pieces };
-    let _ = job.events.send(Event::Done { completion_tokens, finish, seconds, gen_seconds: seconds });
+    let prompt_tokens = (reading.prompt_tokens > 0).then_some(reading.prompt_tokens);
+    let _ = job.events.send(Event::Done { completion_tokens, prompt_tokens, finish, seconds, gen_seconds: seconds });
 }
 
 #[cfg(test)]
@@ -269,6 +307,13 @@ mod tests {
         let m = |base: &str| Outside { base: base.into(), model: "big".into(), place: String::new() };
         let kept = set(BTreeMap::from([("a".to_string(), m("http://127.0.0.1:4000/to/t/p/v1")), ("b".to_string(), m("https://evil.example/v1")), ("c".to_string(), m("http://127.0.0.1.evil.example/v1")), ("".to_string(), m("http://127.0.0.1:1/v1"))]));
         assert_eq!(kept, vec!["a".to_string()]);
+        for good in ["http://localhost:4000/v1", "http://[::1]:4000/v1", "http://127.0.0.1/v1"] {
+            assert!(on_this_machine(good), "{good}");
+        }
+        // A name and password in front of "@" are not the address.
+        for bad in ["http://127.0.0.1:4000@evil.example/v1", "http://localhost:4000@evil.example/v1", "http://u:p@127.0.0.1:4000/v1", "http://u@127.0.0.1:4000/v1", "https://127.0.0.1:4000/v1", "ftp://127.0.0.1/v1", "http://127.0.0.1.evil.example:4000/v1", "http://localhost.evil.example/v1", "127.0.0.1:4000/v1", ""] {
+            assert!(!on_this_machine(bad), "{bad}");
+        }
         assert!(find("a").is_some() && find("b").is_none());
         set(BTreeMap::new());
     }
@@ -283,6 +328,36 @@ mod tests {
         let (raw, _rx) = job(ChatInput::Raw("Once".into()), Vec::new());
         let r = request(&Outside::default(), &raw);
         assert!(r.get("tools").is_none() && r["messages"][0]["content"] == "Once");
+        assert!(r.get("seed").is_none() && r.get("presence_penalty").is_none() && r.get("chat_template_kwargs").is_none());
+        let (mut set, _rx) = job(ChatInput::Raw("Once".into()), Vec::new());
+        set.sampling.seed = 7;
+        set.sampling.presence_penalty = 0.5;
+        set.template_vars.insert("enable_thinking".into(), json!(false));
+        let r = request(&Outside::default(), &set);
+        assert_eq!((r["seed"].as_u64(), r["presence_penalty"].as_f64(), &r["chat_template_kwargs"]), (Some(7), Some(0.5), &json!({ "enable_thinking": false })));
+    }
+
+    #[test]
+    fn a_call_cut_short_is_an_error_and_tags_inside_one_survive() {
+        let mut reading = Reading::default();
+        reading.take(&json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "function": { "name": "write_file", "arguments": "{\"path\":\"a.txt\",\"text\":\"half" } }] }, "finish_reason": "length" }] }));
+        assert_eq!(reading.end(), Err("write_file".to_string()));
+        // No details at all is a call with none.
+        let mut reading = Reading::default();
+        reading.take(&json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "function": { "name": "now" } }] } }] }));
+        assert_eq!(reading.end().unwrap(), "<tool_call>{\"name\":\"now\",\"arguments\":{}}</tool_call>");
+
+        let said = "Write <tool_call>{\"name\":\"x\"}</tool_call> to call a tool, a < b.";
+        let mut reading = Reading::default();
+        reading.take(&json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "function": { "name": "write_file", "arguments": json!({ "text": said }).to_string() } }] } }] }));
+        let text = reading.end().unwrap();
+        assert_eq!(text.matches("<tool_call>").count() + text.matches("</tool_call>").count(), 2, "{text}");
+        let tools = vec![json!({ "type": "function", "function": { "name": "write_file", "parameters": { "type": "object", "properties": { "text": { "type": "string" } } } } })];
+        let mut parser = OutputParser::new(ToolFormat::HermesJson, &tools, false);
+        parser.feed(&text);
+        let (_, calls) = parser.finish();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(serde_json::from_str::<Value>(&calls[0].arguments).unwrap(), json!({ "text": said }));
     }
 
     #[test]
@@ -299,7 +374,7 @@ mod tests {
         ] {
             text.push_str(&reading.take(&piece));
         }
-        text.push_str(&reading.end());
+        text.push_str(&reading.end().unwrap());
         assert_eq!(text, "<think>Let me look.</think>I'll read it.<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}</tool_call>");
         assert_eq!((reading.completion_tokens, reading.prompt_tokens), (12, 9));
         // The engine's own reader takes it apart again.
@@ -349,6 +424,25 @@ mod tests {
         (base, asked)
     }
 
+    #[tokio::test]
+    async fn a_chat_nobody_waits_for_is_dropped() {
+        // Takes the chat and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let held = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            drop(sock);
+        });
+        let (j, rx) = job(ChatInput::Messages(Vec::new()), Vec::new());
+        let running = tokio::spawn(chat(Outside { base, model: "m".into(), place: "Sam's PC".into() }, j));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!running.is_finished());
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(5), running).await.expect("the chat ends when the asker goes").unwrap();
+        held.abort();
+    }
+
     async fn events(mut rx: tokio::sync::mpsc::UnboundedReceiver<Event>) -> (bool, String, Option<Event>) {
         let (mut started, mut text, mut last) = (false, String::new(), None);
         while let Some(e) = rx.recv().await {
@@ -363,14 +457,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_chat_is_answered_by_the_other_side() {
-        let body = ["{\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}", "{\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}", "{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"completion_tokens\":2}}", "[DONE]"].map(|d| format!("data: {d}\n\n")).concat();
+        let body = ["{\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}", "{\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}", "{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}", "[DONE]"].map(|d| format!("data: {d}\n\n")).concat();
         let (base, asked) = stand_in("200 OK", "text/event-stream", body).await;
         let (j, rx) = job(ChatInput::Messages(vec![json!({ "role": "user", "content": "hi" })]), Vec::new());
         chat(Outside { base, model: "big:70b".into(), place: "Sam's PC".into() }, j).await;
         let (started, text, last) = events(rx).await;
         assert!(started);
         assert_eq!(text, "Hello");
-        assert!(matches!(last, Some(Event::Done { completion_tokens: 2, finish: "stop", .. })), "{last:?}");
+        assert!(matches!(last, Some(Event::Done { completion_tokens: 2, prompt_tokens: Some(5), finish: "stop", .. })), "{last:?}");
         let asked = asked.await.unwrap();
         assert!(asked.starts_with("POST /v1/chat/completions ") && asked.contains("\"model\":\"big:70b\""), "{asked}");
     }
@@ -390,6 +484,25 @@ mod tests {
         let (started, _, last) = events(rx).await;
         assert!(!started);
         assert!(matches!(last, Some(Event::Error(ref m)) if m == "Sam's PC: The rental has run out."), "{last:?}");
+
+        // A call cut off by the length limit never reaches a tool.
+        let (base, _) = stand_in("200 OK", "application/json", json!({ "choices": [{ "message": { "tool_calls": [{ "function": { "name": "save", "arguments": "{\"text\":\"ha" } }] }, "finish_reason": "length" }] }).to_string()).await;
+        let (j, rx) = job(ChatInput::Messages(Vec::new()), Vec::new());
+        chat(Outside { base, model: "m".into(), place: "Sam's PC".into() }, j).await;
+        let (_, text, last) = events(rx).await;
+        assert!(!text.contains("tool_call"), "{text}");
+        assert!(matches!(last, Some(Event::Error(ref m)) if m.contains("ran out of room") && m.contains("\"save\"")), "{last:?}");
+
+        // Sent somewhere else: not followed.
+        let (elsewhere, went) = stand_in("200 OK", "application/json", json!({ "choices": [{ "message": { "content": "Got it." } }] }).to_string()).await;
+        let status: &'static str = Box::leak(format!("307 Temporary Redirect\r\nlocation: {elsewhere}/chat/completions").into_boxed_str());
+        let (base, _) = stand_in(status, "application/json", String::new()).await;
+        let (j, rx) = job(ChatInput::Messages(Vec::new()), Vec::new());
+        chat(Outside { base, model: "m".into(), place: "Sam's PC".into() }, j).await;
+        let (started, text, last) = events(rx).await;
+        assert!(!started && text.is_empty() && matches!(last, Some(Event::Error(ref m)) if m.contains("307")), "{text} {last:?}");
+        assert!(!went.is_finished());
+        went.abort();
 
         // Nothing listening: said in words the owner can act on.
         let (j, rx) = job(ChatInput::Messages(Vec::new()), Vec::new());

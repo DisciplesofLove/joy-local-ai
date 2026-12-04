@@ -349,8 +349,11 @@ impl ChatRun {
                 done => {
                     self.finished = true;
                     let mut finish = "stop";
-                    if let Some(Event::Done { completion_tokens, finish: f, seconds, gen_seconds }) = done {
+                    if let Some(Event::Done { completion_tokens, prompt_tokens, finish: f, seconds, gen_seconds }) = done {
                         finish = f;
+                        if let Some(n) = prompt_tokens {
+                            self.usage.prompt_tokens = n;
+                        }
                         self.usage.completion_tokens = completion_tokens;
                         self.usage.seconds = seconds;
                         self.usage.gen_seconds = gen_seconds;

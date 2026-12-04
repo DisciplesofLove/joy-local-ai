@@ -140,7 +140,9 @@ pub struct Embeddings {
 pub enum Event {
     Started { model: String, format: ToolFormat, thinking_open: bool, prompt_tokens: usize, cached_tokens: usize, load_ms: u64, prompt_ms: u64 },
     Text(String),
-    Done { completion_tokens: usize, finish: &'static str, seconds: f64, gen_seconds: f64 },
+    /// `prompt_tokens` is for a reply whose prompt was counted somewhere
+    /// else and only known at the end; a model run here says it at the start.
+    Done { completion_tokens: usize, prompt_tokens: Option<usize>, finish: &'static str, seconds: f64, gen_seconds: f64 },
     Error(String),
 }
 
@@ -837,6 +839,6 @@ fn run_chat(model: &LlamaModel, ctx: &mut LlamaContext<'_>, cache: &mut Vec<Llam
     }
     let seconds = started.elapsed().as_secs_f64();
     let gen_seconds = gen_started.elapsed().as_secs_f64();
-    let _ = job.events.send(Event::Done { completion_tokens: produced, finish, seconds, gen_seconds });
+    let _ = job.events.send(Event::Done { completion_tokens: produced, prompt_tokens: None, finish, seconds, gen_seconds });
     Ok((produced > 8 && gen_seconds > 0.0).then(|| produced as f64 / gen_seconds))
 }
