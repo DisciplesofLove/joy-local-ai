@@ -33,6 +33,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .merge(ollama::routes())
         .merge(crate::mcp_server::routes())
         .merge(crate::a2a::routes())
+        .merge(crate::outside::routes())
         // Agent conversations carry whole files.
         .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
         .with_state(engine)

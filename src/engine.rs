@@ -252,11 +252,26 @@ impl Engine {
 
     pub fn chat(&self, job: ChatJob) {
         let model = job.model.clone();
+        // A model that lives on a rented PC is asked there. One this machine
+        // holds under the same name comes first.
+        if self.find(&model).is_none() {
+            if let Some(outside) = crate::outside::find(&model) {
+                match tokio::runtime::Handle::try_current() {
+                    Ok(runtime) => drop(runtime.spawn(crate::outside::chat(outside, job))),
+                    Err(_) => drop(job.events.send(Event::Error("The engine can't reach outside models from here.".into()))),
+                }
+                return;
+            }
+        }
         self.dispatch(&model, Work::Chat(job));
     }
 
     pub fn embed(&self, job: EmbedJob) {
         let model = job.model.clone();
+        if self.find(&model).is_none() && crate::outside::find(&model).is_some() {
+            let _ = job.reply.send(Err(anyhow!("\"{model}\" is on a rented PC, which only answers chats. Use a model in this engine for embeddings.")));
+            return;
+        }
         self.dispatch(&model, Work::Embed(job));
     }
 

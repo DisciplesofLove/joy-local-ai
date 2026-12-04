@@ -28,10 +28,12 @@ pub fn routes() -> Router<AppState> {
 async fn models(State(engine): State<AppState>) -> Json<Value> {
     let dirs = engine.config.extra_dirs.clone();
     let found = tokio::task::spawn_blocking(move || registry::discover(&dirs)).await.unwrap_or_default();
-    let data: Vec<Value> = found
+    let mut data: Vec<Value> = found
         .iter()
         .map(|m| json!({ "id": m.name, "object": "model", "created": m.modified, "owned_by": m.source, "size": m.size, "path": m.path, "adapter": m.adapter }))
         .collect();
+    // Models on rented PCs, unless this machine holds one by the same name.
+    data.extend(crate::outside::all().into_iter().filter(|(name, _)| !found.iter().any(|m| &m.name == name)).map(|(name, m)| json!({ "id": name, "object": "model", "created": 0, "owned_by": "outside", "size": 0, "place": m.place })));
     Json(json!({ "object": "list", "data": data }))
 }
 

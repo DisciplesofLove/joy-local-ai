@@ -10,6 +10,7 @@ pub mod mcp;
 pub mod mcp_server;
 pub mod ollama;
 pub mod openai;
+pub mod outside;
 pub mod prompt;
 pub mod registry;
 pub mod server;

@@ -54,10 +54,12 @@ fn digest(m: &ModelEntry) -> String {
 async fn tags(State(engine): State<AppState>) -> Json<Value> {
     let dirs = engine.config.extra_dirs.clone();
     let found = tokio::task::spawn_blocking(move || registry::discover(&dirs)).await.unwrap_or_default();
-    let models: Vec<Value> = found
+    let mut models: Vec<Value> = found
         .iter()
         .map(|m| json!({ "name": m.name, "model": m.name, "modified_at": rfc3339(m.modified), "size": m.size, "digest": digest(m), "details": details(m), "joy_source": m.source }))
         .collect();
+    // Models on rented PCs, unless this machine holds one by the same name.
+    models.extend(crate::outside::all().into_iter().filter(|(name, _)| !found.iter().any(|m| &m.name == name)).map(|(name, m)| json!({ "name": name, "model": name, "modified_at": rfc3339(0), "size": 0, "digest": "", "details": {}, "joy_source": "outside", "joy_place": m.place })));
     Json(json!({ "models": models }))
 }
 
