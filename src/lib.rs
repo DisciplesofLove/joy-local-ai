@@ -4,6 +4,7 @@
 
 pub mod a2a;
 pub mod agent;
+pub mod control;
 pub mod engine;
 pub mod hub;
 pub mod mcp;

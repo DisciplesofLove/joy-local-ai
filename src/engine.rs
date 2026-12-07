@@ -245,6 +245,22 @@ impl Engine {
         registry::find(name, &self.config.extra_dirs)
     }
 
+    /// Bytes a model may take and still count as fitting: half the memory of
+    /// the biggest device (system memory for the processor, the graphics card's
+    /// own memory), as on Sovereign OS. `JOY_ENGINE_BUDGET_GB` overrides it.
+    pub fn memory_budget(&self) -> u64 {
+        if let Some(gb) = std::env::var("JOY_ENGINE_BUDGET_GB").ok().and_then(|v| v.trim().parse::<f64>().ok()) {
+            return (gb * 1_073_741_824.0) as u64;
+        }
+        static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *BUDGET.get_or_init(|| llama_cpp_2::list_llama_ggml_backend_devices().iter().map(|d| d.memory_total as u64).max().unwrap_or(0) / 2)
+    }
+
+    /// The model used when a request names none, and why.
+    pub fn default_model(&self) -> Option<(ModelEntry, &'static str)> {
+        registry::pick_default(&registry::discover(&self.config.extra_dirs), self.memory_budget(), registry::pinned_default().as_deref())
+    }
+
     fn missing(&self, name: &str) -> String {
         format!(
             "Model \"{name}\" isn't installed. Pull it on the Engine page, put a .gguf file in {}, or pull it with Ollama.",

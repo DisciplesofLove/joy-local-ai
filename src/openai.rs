@@ -108,7 +108,7 @@ fn usage_json(u: &Usage) -> Value {
 }
 
 async fn chat(State(engine): State<AppState>, Json(body): Json<Value>) -> Response {
-    let model = match required_model(&body) {
+    let model = match crate::control::model_or_default(&engine, &body) {
         Ok(m) => m,
         Err(r) => return r,
     };
@@ -213,7 +213,7 @@ fn stream_chat(run: Runner, id: String, object: &'static str) -> Sse<impl future
 }
 
 async fn completions(State(engine): State<AppState>, Json(body): Json<Value>) -> Response {
-    let model = match required_model(&body) {
+    let model = match crate::control::model_or_default(&engine, &body) {
         Ok(m) => m,
         Err(r) => return r,
     };

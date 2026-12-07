@@ -34,6 +34,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .merge(crate::mcp_server::routes())
         .merge(crate::a2a::routes())
         .merge(crate::outside::routes())
+        .merge(crate::control::routes())
         // Agent conversations carry whole files.
         .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
         .with_state(engine)
@@ -45,6 +46,7 @@ async fn status(State(engine): State<AppState>) -> Json<Value> {
         "uptime_secs": engine.started.elapsed().as_secs(),
         "gpu_offload": engine.gpu_offload(),
         "loaded": engine.loaded(),
+        "default_model": engine.default_model().map(|(m, why)| json!({ "name": m.name, "why": why })),
         "config": {
             "ctx_size": engine.config.ctx_size,
             "gpu_layers": engine.config.gpu_layers,

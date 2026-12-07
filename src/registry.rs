@@ -85,6 +85,57 @@ pub fn joy_models_dir() -> Option<PathBuf> {
     legacy_models_dir()
 }
 
+/// The pinned default model's name lives in `<models dir>/.default`, as on
+/// Sovereign OS's engine (`joy-engine use NAME`).
+pub fn default_file() -> Option<PathBuf> {
+    joy_models_dir().map(|d| d.join(".default"))
+}
+
+pub fn pinned_default() -> Option<String> {
+    let text = std::fs::read_to_string(default_file()?).ok()?;
+    Some(text.trim().to_string()).filter(|t| !t.is_empty())
+}
+
+/// Pins (or with "" unpins) the model used when a request names none.
+pub fn set_pinned_default(name: &str) -> std::io::Result<()> {
+    let Some(path) = default_file() else { return Ok(()) };
+    if name.trim().is_empty() {
+        return match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, name.trim())
+}
+
+/// Models that only make embeddings can't answer a chat.
+pub fn looks_like_embedding(m: &ModelEntry) -> bool {
+    let n = m.name.to_ascii_lowercase();
+    n.contains("embed") || n.contains("bge-") || n.contains("minilm") || n.contains("rerank")
+}
+
+/// The model used when a request names none, and why: `$JOY_MODEL`, else the
+/// pinned one, else the biggest chat model that fits in `budget` bytes (half
+/// the memory), else the smallest. The same rule as Sovereign OS's engine.
+pub fn pick_default(all: &[ModelEntry], budget: u64, pinned: Option<&str>) -> Option<(ModelEntry, &'static str)> {
+    if let Some(wanted) = std::env::var("JOY_MODEL").ok().filter(|w| !w.trim().is_empty()) {
+        if let Some(m) = lookup(all, &wanted) {
+            return Some((m.clone(), "JOY_MODEL"));
+        }
+    }
+    if let Some(m) = pinned.and_then(|p| lookup(all, p)) {
+        return Some((m.clone(), "pinned"));
+    }
+    let chat: Vec<&ModelEntry> = all.iter().filter(|m| m.source != "preset" && !looks_like_embedding(m) && m.size > 0).collect();
+    if let Some(m) = chat.iter().filter(|m| budget == 0 || m.size <= budget).max_by_key(|m| (m.size, std::cmp::Reverse(m.name.clone()))) {
+        return Some(((*m).clone(), "biggest that fits"));
+    }
+    chat.iter().min_by_key(|m| m.size).map(|m| ((*m).clone(), "smallest (none fits)"))
+}
+
 pub fn presets_file() -> Option<PathBuf> {
     joy_models_dir().map(|d| d.join("presets.json"))
 }
@@ -320,6 +371,18 @@ fn is_gguf(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picks_the_biggest_chat_model_that_fits() {
+        let e = |name: &str, gb: u64, source: &'static str| ModelEntry { name: name.into(), path: PathBuf::from(name), adapter: None, size: gb << 30, source, modified: 0, digest: None, preset: None };
+        let all = vec![e("small:1b", 1, "gguf"), e("mid:8b", 5, "ollama"), e("big:70b", 42, "ollama"), e("nomic-embed-text", 1, "ollama"), e("mid-preset", 5, "preset")];
+        assert_eq!(pick_default(&all, 16 << 30, None).unwrap().0.name, "mid:8b");
+        assert_eq!(pick_default(&all, 64 << 30, None).unwrap().0.name, "big:70b");
+        assert_eq!(pick_default(&all, 512 << 20, None).unwrap(), (all[0].clone(), "smallest (none fits)"));
+        assert_eq!(pick_default(&all, 16 << 30, Some("big:70b")).unwrap().1, "pinned");
+        assert_eq!(pick_default(&all, 16 << 30, Some("gone")).unwrap().0.name, "mid:8b");
+        assert!(pick_default(&[], 16 << 30, None).is_none());
+    }
 
     #[test]
     fn reads_ollama_manifests_system_and_params() {

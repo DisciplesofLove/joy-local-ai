@@ -1,5 +1,8 @@
 //! joy-engine serve [--host 127.0.0.1] [--port 33090] [--ctx 32768] [--gpu-layers 999] [--models DIR]...
 //! joy-engine list
+//! joy-engine model          (the model used when a request names none, and why)
+//! joy-engine use NAME       (always use NAME when a request names none; "" to stop)
+//! joy-engine bench [--model NAME] [--tokens 64]   (speed test)
 //! joy-engine devices
 //! joy-engine mcp            (stdio MCP bridge to a running engine)
 
@@ -14,6 +17,9 @@ fn main() -> Result<()> {
     let mut host = "127.0.0.1".to_string();
     let mut port = std::env::var("JOY_ENGINE_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT);
     let mut iter = args.into_iter();
+    let mut positional: Vec<String> = Vec::new();
+    let mut bench_model = String::new();
+    let mut bench_tokens = 64usize;
     while let Some(flag) = iter.next() {
         let mut value = || iter.next().ok_or_else(|| anyhow::anyhow!("{flag} needs a value"));
         match flag.as_str() {
@@ -23,6 +29,9 @@ fn main() -> Result<()> {
             "--gpu-layers" => config.gpu_layers = value()?.parse()?,
             "--keep-alive" => config.keep_alive = std::time::Duration::from_secs(value()?.parse()?),
             "--models" => config.extra_dirs.push(value()?.into()),
+            "--model" => bench_model = value()?,
+            "--tokens" => bench_tokens = value()?.parse()?,
+            other if !other.starts_with("--") => positional.push(other.to_string()),
             other => bail!("Unknown option {other}"),
         }
     }
@@ -60,6 +69,39 @@ fn main() -> Result<()> {
                 Ok(())
             })
         }
+        "model" => {
+            let engine = Engine::start(config)?;
+            match engine.default_model() {
+                Some((m, why)) => println!("{} ({} MB, {why}) {}", m.name, m.size / 1_048_576, m.path.display()),
+                None => println!("No model is installed."),
+            }
+            println!("Fits: models up to {} MB (half the memory)", engine.memory_budget() / 1_048_576);
+            Ok(())
+        }
+        "use" => {
+            let name = positional.first().cloned().unwrap_or_default();
+            if !name.is_empty() && registry::find(&name, &config.extra_dirs).is_none() {
+                bail!("Model \"{name}\" isn't installed. See joy-engine list.");
+            }
+            registry::set_pinned_default(&name)?;
+            println!("{}", if name.is_empty() { "No model pinned: the biggest that fits is used.".to_string() } else { format!("{name} is used when a request names no model.") });
+            Ok(())
+        }
+        "bench" => {
+            let engine = Engine::start(config)?;
+            let model = if bench_model.is_empty() { engine.default_model().map(|(m, _)| m.name).ok_or_else(|| anyhow::anyhow!("No model is installed."))? } else { bench_model };
+            let runtime = tokio::runtime::Runtime::new()?;
+            runtime.block_on(async move {
+                eprintln!("joy-engine: speed test of {model} (reads about 400 tokens, writes {bench_tokens})");
+                match joy_engine::control::run_bench(&engine, &model, bench_tokens).await {
+                    Ok(r) => {
+                        println!("{model}: loads in {:.1} s, reads {} tokens/s, writes {} tokens/s{}", r["load_ms"].as_f64().unwrap_or(0.0) / 1000.0, r["read_per_sec"], r["write_per_sec"], if r["gpu"] == true { " (graphics card)" } else { " (processor)" });
+                        Ok(())
+                    }
+                    Err(_) => bail!("The speed test failed. Run with JOY_ENGINE_DEBUG=1 to see why."),
+                }
+            })
+        }
         "devices" => {
             let _backend = llama_cpp_2::llama_backend::LlamaBackend::init()?;
             for d in llama_cpp_2::list_llama_ggml_backend_devices() {
@@ -77,6 +119,6 @@ fn main() -> Result<()> {
                 Ok(())
             })
         }
-        other => bail!("Unknown command {other}. Use serve, list or devices."),
+        other => bail!("Unknown command {other}. Use serve, list, model, use, bench, devices or mcp."),
     }
 }

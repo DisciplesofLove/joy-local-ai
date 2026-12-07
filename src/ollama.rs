@@ -268,7 +268,7 @@ async fn load_only(engine: &AppState, model: String, body: &Value, chat: bool) -
 }
 
 async fn chat(State(engine): State<AppState>, Json(body): Json<Value>) -> Response {
-    let model = match required_model(&body) {
+    let model = match crate::control::model_or_default(&engine, &body) {
         Ok(m) => m,
         Err(r) => return r,
     };
@@ -296,7 +296,7 @@ async fn chat(State(engine): State<AppState>, Json(body): Json<Value>) -> Respon
 }
 
 async fn generate(State(engine): State<AppState>, Json(body): Json<Value>) -> Response {
-    let model = match required_model(&body) {
+    let model = match crate::control::model_or_default(&engine, &body) {
         Ok(m) => m,
         Err(r) => return r,
     };
