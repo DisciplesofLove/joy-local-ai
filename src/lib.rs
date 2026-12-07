@@ -15,6 +15,11 @@ pub mod outside;
 pub mod prompt;
 pub mod registry;
 pub mod server;
+pub mod studio;
 pub mod tools;
 
 pub const DEFAULT_PORT: u16 = 33090;
+
+/// Ollama's port: also answered when Ollama itself isn't running, so apps made
+/// for Ollama work unchanged.
+pub const OLLAMA_PORT: u16 = 11434;

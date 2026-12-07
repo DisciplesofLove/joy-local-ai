@@ -1,0 +1,100 @@
+# A tag like v0.2.0 builds Joy Local AI for Windows, Linux and macOS and attaches
+# the programs to a GitHub release of that name. A push or pull request that
+# changes the code is built and tested the same way, without a release.
+name: release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths: ["src/**", "studio/**", "Cargo.*", ".github/workflows/**"]
+  pull_request:
+    paths: ["src/**", "studio/**", "Cargo.*", ".github/workflows/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Graphics cards through Vulkan on Windows and Linux, Metal on macOS;
+          # the -cpu builds need no graphics driver at all.
+          - os: windows-latest
+            features: ""
+            file: joy-engine.exe
+            name: joy-engine-windows-x86_64-vulkan.exe
+          - os: windows-latest
+            features: "--no-default-features"
+            file: joy-engine.exe
+            name: joy-engine-windows-x86_64-cpu.exe
+          - os: ubuntu-24.04
+            features: ""
+            file: joy-engine
+            name: joy-engine-linux-x86_64-vulkan
+          - os: ubuntu-24.04
+            features: "--no-default-features"
+            file: joy-engine
+            name: joy-engine-linux-x86_64-cpu
+          - os: macos-latest
+            features: "--no-default-features --features metal"
+            file: joy-engine
+            name: joy-engine-macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Vulkan SDK (Windows)
+        if: matrix.os == 'windows-latest' && matrix.features == ''
+        uses: humbletim/install-vulkan-sdk@v1.2
+        with:
+          version: 1.4.309.0
+          cache: true
+      - name: Vulkan and build tools (Linux)
+        if: startsWith(matrix.os, 'ubuntu')
+        run: sudo apt-get update && sudo apt-get install -y cmake clang libvulkan-dev glslc
+      - name: MSVC tools (Windows)
+        if: matrix.os == 'windows-latest'
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Ninja and a short target folder (Windows path limit)
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          choco install ninja -y --no-progress
+          echo "CARGO_TARGET_DIR=C:/t" >> "$GITHUB_ENV"
+          echo "CMAKE_GENERATOR=Ninja" >> "$GITHUB_ENV"
+      - name: Test
+        shell: bash
+        run: cargo test --release ${{ matrix.features }}
+      - name: Build
+        shell: bash
+        run: cargo build --release --locked ${{ matrix.features }}
+      - name: Name it
+        shell: bash
+        run: |
+          mkdir out
+          cp "${CARGO_TARGET_DIR:-target}/release/${{ matrix.file }}" "out/${{ matrix.name }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: out/${{ matrix.name }}
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Checksums
+        run: cd out && sha256sum joy-engine-* > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" out/* --repo "${{ github.repository }}" --title "Joy Local AI ${{ github.ref_name }}" --generate-notes

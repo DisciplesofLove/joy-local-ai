@@ -8,7 +8,7 @@
 
 use anyhow::{bail, Result};
 use joy_engine::engine::{Engine, EngineConfig};
-use joy_engine::{registry, server, DEFAULT_PORT};
+use joy_engine::{registry, server, DEFAULT_PORT, OLLAMA_PORT};
 
 fn main() -> Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -114,7 +114,22 @@ fn main() -> Result<()> {
             let runtime = tokio::runtime::Runtime::new()?;
             runtime.block_on(async move {
                 let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
-                eprintln!("joy-engine listening on http://{host}:{port}/v1");
+                eprintln!("joy-engine listening on http://{host}:{port}/v1 (studio at http://{host}:{port}/)");
+                // Stand in for Ollama on its own port when nothing else holds it.
+                // JOY_ENGINE_OLLAMA_PORT=0 turns this off; another number moves it.
+                let ollama_port = std::env::var("JOY_ENGINE_OLLAMA_PORT").ok().and_then(|p| p.trim().parse::<u16>().ok()).unwrap_or(OLLAMA_PORT);
+                if ollama_port != 0 && ollama_port != port {
+                    match tokio::net::TcpListener::bind((host.as_str(), ollama_port)).await {
+                        Ok(second) => {
+                            eprintln!("joy-engine also answering as Ollama on http://{host}:{ollama_port}");
+                            let router = server::router(engine.clone());
+                            tokio::spawn(async move {
+                                let _ = axum::serve(second, router).await;
+                            });
+                        }
+                        Err(_) => eprintln!("joy-engine: port {ollama_port} is taken (Ollama is running?), so only port {port} is used"),
+                    }
+                }
                 axum::serve(listener, server::router(engine)).await?;
                 Ok(())
             })

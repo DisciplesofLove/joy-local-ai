@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Joy Local AI</title>
+<style>
+:root { --bg: #0b0c22; --panel: #15173a; --line: #2a2d5c; --text: #e8e9ff; --muted: #9a9cc8; --accent: #7c5cff; --ok: #3ad29f; --bad: #ff6b81; }
+@media (prefers-color-scheme: light) { :root { --bg: #f6f6fb; --panel: #ffffff; --line: #dcdcec; --text: #17182e; --muted: #5d5f80; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+header { display: flex; align-items: center; gap: 12px; padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line); flex-wrap: wrap; position: sticky; top: 0; z-index: 2; }
+header h1 { margin: 0; font-size: 17px; }
+header nav { display: flex; gap: 4px; flex-wrap: wrap; }
+.gap { flex: 1; }
+button, select, input, textarea { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; }
+button { cursor: pointer; }
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:disabled { opacity: .5; cursor: default; }
+button.primary, nav button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.link { border: none; background: none; color: var(--accent); padding: 0; text-decoration: underline; }
+main { padding: 16px; max-width: 1200px; margin: 0 auto; }
+section { margin-bottom: 22px; }
+h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 0 0 8px; }
+table { width: 100%; border-collapse: collapse; }
+th { text-align: left; font-weight: 600; color: var(--muted); font-size: 12px; padding: 4px 8px; border-bottom: 1px solid var(--line); }
+td { padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+td button { margin: 0 4px 4px 0; }
+.name { font-weight: 600; word-break: break-all; }
+.muted { color: var(--muted); font-size: 12px; }
+.ok { color: var(--ok); } .bad { color: var(--bad); white-space: pre-wrap; }
+.tag { font-size: 11px; padding: 1px 7px; border-radius: 9px; border: 1px solid var(--line); color: var(--muted); }
+.state { font-size: 12px; padding: 2px 9px; border-radius: 10px; border: 1px solid var(--line); }
+.state.up { color: var(--ok); border-color: var(--ok); } .state.down { color: var(--bad); border-color: var(--bad); }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.row input:not([type=checkbox]) { flex: 1; min-width: 200px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; }
+.bar { height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; margin-top: 4px; } .bar div { height: 100%; background: var(--accent); }
+#notice { margin: 0 0 12px; }
+.chat { display: grid; grid-template-columns: 230px 1fr; gap: 16px; }
+.side { display: flex; flex-direction: column; gap: 4px; border-right: 1px solid var(--line); padding-right: 10px; max-height: calc(100vh - 120px); overflow: auto; }
+.item { padding: 6px 8px; border-radius: 6px; cursor: pointer; display: flex; gap: 4px; }
+.item:hover { background: var(--panel); } .item.on { background: color-mix(in srgb, var(--accent) 18%, transparent); }
+.item div { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.msgs { display: flex; flex-direction: column; gap: 8px; margin: 10px 0; }
+.msg { padding: 8px 11px; border-radius: 8px; white-space: pre-wrap; word-break: break-word; }
+.msg.user { background: color-mix(in srgb, var(--accent) 16%, transparent); align-self: flex-end; max-width: 80%; }
+.msg.assistant { background: var(--panel); border: 1px solid var(--line); }
+.msg .meta { color: var(--muted); font-size: 12px; margin-top: 6px; white-space: normal; }
+.think, .tool { color: var(--muted); font-size: 12px; font-family: ui-monospace, monospace; white-space: pre-wrap; }
+.form { display: grid; grid-template-columns: 170px 1fr; gap: 6px 10px; align-items: center; max-width: 760px; margin: 8px 0; }
+.form label { color: var(--muted); font-size: 12px; }
+textarea { width: 100%; }
+code { font-family: ui-monospace, monospace; font-size: 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px; }
+@media (max-width: 760px) { .chat { grid-template-columns: 1fr; } .side { border: none; max-height: 200px; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Joy Local AI</h1>
+  <span id="state" class="state">Checking…</span>
+  <nav id="tabs"></nav>
+  <span class="gap"></span>
+  <span class="muted" id="version"></span>
+</header>
+<main>
+  <p id="notice"></p>
+  <div id="view"></div>
+</main>
+<script>
+"use strict";
+// Joy Local AI's own studio. It talks to the engine that serves it, over the same
+// requests JoyCreate and Ollama clients use; nothing here is stored outside the
+// engine except chats, which stay in this browser.
+const $ = (s) => document.querySelector(s);
+const esc = (t) => String(t ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const mb = (n) => (n >= 1e9 ? (n / 1e9).toFixed(1) + " GB" : Math.round((n || 0) / 1e6) + " MB");
+const TABS = [["models", "Models"], ["get", "Get models"], ["chat", "Chat"], ["speed", "Speed tests"], ["mcp", "MCP servers"], ["agents", "Agents"], ["connect", "Connect apps"]];
+let tab = location.hash.slice(1) || "models";
+let busy = null;
+
+async function api(method, path, body) {
+  const r = await fetch(path, { method, headers: body ? { "content-type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined });
+  const text = await r.text();
+  let v; try { v = JSON.parse(text); } catch { v = { text }; }
+  if (!r.ok) throw new Error((v.error && (v.error.message || v.error)) || text || r.statusText);
+  return v;
+}
+const get = (p) => api("GET", p);
+function notice(text, ok = true) { $("#notice").className = ok ? "ok" : "bad"; $("#notice").textContent = text || ""; }
+
+function drawTabs() {
+  $("#tabs").innerHTML = TABS.map(([k, l]) => `<button class="${k === tab ? "on" : ""}" data-tab="${k}">${l}</button>`).join("");
+  $("#tabs").querySelectorAll("button").forEach((b) => (b.onclick = () => { tab = b.dataset.tab; location.hash = tab; notice(""); draw(); }));
+}
+
+async function heartbeat() {
+  try {
+    const s = await get("/v1/engine/status");
+    $("#state").className = "state up";
+    $("#state").textContent = s.gpu_offload ? "Running · graphics card" : "Running · processor";
+    $("#version").textContent = "v" + s.version;
+  } catch { $("#state").className = "state down"; $("#state").textContent = "Not answering"; }
+}
+
+// ── Models ──
+async function drawModels(v) {
+  const [tags, status, def] = await Promise.all([get("/api/tags"), get("/v1/engine/status"), get("/v1/engine/default").catch(() => ({}))]);
+  const loaded = status.loaded || [];
+  const models = (tags.models || []).filter((m) => m.joy_source !== "outside");
+  v.innerHTML = `
+  <section><h2>Default model</h2>
+    ${def.model ? `<p>Requests that name no model get <span class="name">${esc(def.model)}</span> <span class="muted">(${esc(def.why)}; models up to ${mb(def.budget_bytes)} fit in half the memory)</span>
+      ${def.pinned ? ` <button class="link" id="unpin">Stop pinning</button>` : ""}</p>` : `<p class="muted">No model yet. Get one in Get models.</p>`}
+    ${busy ? `<p class="muted">Working: ${esc(busy)}… (a first load can take minutes)</p>` : ""}
+  </section>
+  <section><h2>Running now</h2>
+    ${loaded.length ? `<table><tr><th>Model</th><th>State</th><th>Context</th><th>Speed</th><th>Requests</th><th></th></tr>
+    ${loaded.map((m) => `<tr><td class="name">${esc(m.name)}</td><td>${esc(m.busy ? "working" : m.state)}</td><td>${m.ctx_size}</td><td>${m.last_tokens_per_second ? Math.round(m.last_tokens_per_second) + " tokens/s" : ""}</td><td>${m.requests}</td>
+      <td><button data-unload="${esc(m.name)}">Unload</button></td></tr>`).join("")}</table>`
+    : `<p class="muted">Nothing is loaded. A model loads on its first request and unloads after ${Math.round((status.config?.keep_alive_secs || 900) / 60)} idle minutes.</p>`}
+  </section>
+  <section><h2>Installed (${models.length})</h2>
+    <p class="muted">Models pulled here, .gguf files in the models folder, everything already in Ollama (nothing is downloaded twice), and presets.</p>
+    <table><tr><th>Name</th><th>Size</th><th>Details</th><th></th></tr>
+    ${models.map((m) => `<tr><td class="name">${esc(m.name)}</td><td>${mb(m.size)}</td><td class="muted">${esc([m.details?.parameter_size, m.details?.quantization_level, m.joy_source].filter(Boolean).join(" · "))}</td>
+      <td><button data-load="${esc(m.name)}" ${busy ? "disabled" : ""}>Load now</button><button data-bench="${esc(m.name)}" ${busy ? "disabled" : ""}>Speed test</button>
+      ${m.name === def.model ? `<span class="tag">Default</span>` : `<button data-default="${esc(m.name)}" ${busy ? "disabled" : ""}>Make default</button>`}
+      ${m.joy_source === "ollama" ? `<span class="muted">in Ollama</span>` : `<button data-remove="${esc(m.name)}">Remove</button>`}</td></tr>`).join("")}
+    </table>
+  </section>`;
+  const act = async (label, fn) => {
+    if (busy) return;
+    busy = label; draw();
+    try { notice(await fn()); } catch (e) { notice(e.message, false); }
+    busy = null; draw();
+  };
+  v.querySelectorAll("[data-load]").forEach((b) => (b.onclick = () => act("loading " + b.dataset.load, async () => { const r = await api("POST", "/v1/engine/load", { model: b.dataset.load }); return `${r.model} is loaded (${(r.load_ms / 1000).toFixed(1)} s).`; })));
+  v.querySelectorAll("[data-bench]").forEach((b) => (b.onclick = () => act("speed test of " + b.dataset.bench, async () => { const r = await api("POST", "/v1/engine/bench", { model: b.dataset.bench }); return `${r.model}: reads ${r.read_per_sec} tokens/s, writes ${r.write_per_sec} tokens/s.`; })));
+  v.querySelectorAll("[data-default]").forEach((b) => (b.onclick = () => act("pinning", async () => { await api("PUT", "/v1/engine/default", { model: b.dataset.default }); return `${b.dataset.default} is used when a request names no model.`; })));
+  v.querySelectorAll("[data-unload]").forEach((b) => (b.onclick = async () => { await api("POST", "/v1/engine/unload", { model: b.dataset.unload }); draw(); }));
+  v.querySelectorAll("[data-remove]").forEach((b) => (b.onclick = async () => { if (!confirm(`Delete ${b.dataset.remove} from this computer?`)) return; try { await api("DELETE", "/api/delete", { model: b.dataset.remove }); notice("Removed " + b.dataset.remove); } catch (e) { notice(e.message, false); } draw(); }));
+  const un = $("#unpin"); if (un) un.onclick = () => act("unpinning", async () => { await api("PUT", "/v1/engine/default", { model: "" }); return "No model pinned: the biggest that fits is used."; });
+}
+
+// ── Get models ──
+let found = [], files = null;
+async function drawGet(v) {
+  const pulls = (await get("/v1/engine/pulls")).pulls || [];
+  v.innerHTML = `
+  <section><h2>Pull by name</h2>
+    <div class="row"><input id="direct" placeholder="An Ollama library name (llama3.2:3b) or hf.co/owner/repo:Q4_K_M"><button class="primary" id="pull">Pull</button></div>
+  </section>
+  <section><h2>Search Hugging Face</h2>
+    <div class="row"><input id="q" placeholder="qwen3, llama, gemma, mistral…"><button id="search">Search</button></div>
+    ${found.map((r) => `<div class="card"><div class="row"><span class="name">${esc(r.id)}</span><span class="muted">${r.downloads ?? 0} downloads · ${r.likes ?? 0} likes</span><span class="gap"></span><button data-files="${esc(r.id)}">Sizes</button></div>
+      ${files && files.repo === r.id ? `<table>${files.files.map((f) => `<tr><td>${esc(f.quant)}</td><td>${mb(f.size)}</td><td><button data-pull="hf.co/${esc(r.id)}:${esc(f.quant)}">Pull</button></td></tr>`).join("")}</table>` : ""}</div>`).join("")}
+  </section>
+  ${pulls.length ? `<section><h2>Downloads</h2>${pulls.map((p) => `<div class="card"><span class="name">${esc(p.name)}</span> <span class="muted">${esc(p.error || p.status)}</span>
+    ${p.total && !p.done ? `<div class="bar"><div style="width:${Math.round((100 * p.completed) / p.total)}%"></div></div>` : ""}</div>`).join("")}</section>` : ""}`;
+  const pull = async (name) => {
+    if (!name) return;
+    notice("Pulling " + name + "… it carries on if you leave this page.");
+    api("POST", "/api/pull", { model: name, stream: false }).then(() => { notice(name + " is ready."); draw(); }, (e) => notice(e.message, false));
+    setTimeout(draw, 800);
+  };
+  $("#pull").onclick = () => pull($("#direct").value.trim());
+  $("#search").onclick = async () => { try { found = (await get("/v1/engine/search?q=" + encodeURIComponent($("#q").value))).models || []; files = null; draw(); } catch (e) { notice(e.message, false); } };
+  v.querySelectorAll("[data-files]").forEach((b) => (b.onclick = async () => { try { files = await get("/v1/engine/files?repo=" + encodeURIComponent(b.dataset.files)); draw(); } catch (e) { notice(e.message, false); } }));
+  v.querySelectorAll("[data-pull]").forEach((b) => (b.onclick = () => pull(b.dataset.pull)));
+}
+
+// ── Chat ──
+const SETTINGS = { system: "", temperature: 0.7, num_predict: 2048, top_p: 0.9, top_k: 40, repeat_penalty: 1.1, num_ctx: 4096, seed: "", mcp: false };
+let chats = JSON.parse(localStorage.getItem("jla-chats") || "[]");
+let current = null, controller = null, live = null, showSettings = false;
+let settings = Object.assign({}, SETTINGS, JSON.parse(localStorage.getItem("jla-settings") || "{}"));
+const save = () => { localStorage.setItem("jla-chats", JSON.stringify(chats)); localStorage.setItem("jla-settings", JSON.stringify(settings)); };
+function md(text) {
+  // Small, safe Markdown: everything is escaped first, then code, bold and italics.
+  let h = esc(text);
+  h = h.replace(/```(\w*)\n([\s\S]*?)```/g, (_, l, c) => `<pre><code>${c}</code></pre>`);
+  h = h.replace(/`([^`\n]+)`/g, "<code>$1</code>").replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>").replace(/(^|\s)\*([^*\n]+)\*/g, "$1<i>$2</i>");
+  return h;
+}
+async function drawChat(v) {
+  const tags = await get("/api/tags").catch(() => ({ models: [] }));
+  const names = (tags.models || []).map((m) => m.name).filter((n) => !/embed/i.test(n));
+  const def = await get("/v1/engine/default").catch(() => ({}));
+  const chat = chats.find((c) => c.id === current);
+  const model = chat?.model || settings.model || def.model || names[0] || "";
+  const S = settings;
+  v.innerHTML = `<div class="chat">
+    <div class="side"><button class="primary" id="new">New chat</button>
+      ${chats.length ? "" : `<p class="muted">Chats are kept in this browser.</p>`}
+      ${chats.map((c) => `<div class="item ${c.id === current ? "on" : ""}" data-open="${c.id}"><div><b>${esc(c.title)}</b><br><span class="muted">${esc(c.model)}</span></div><button class="link" data-del="${c.id}" title="Delete">✕</button></div>`).join("")}
+    </div>
+    <div>
+      <div class="row"><select id="model">${names.map((n) => `<option ${n === model ? "selected" : ""}>${esc(n)}</option>`).join("")}</select>
+        <button id="toggle">${showSettings ? "Hide settings" : "Settings"}</button>
+        <label><input type="checkbox" id="mcp" ${S.mcp ? "checked" : ""}> Use MCP tools</label></div>
+      ${showSettings ? `<div class="form">
+        <label>System prompt</label><textarea id="s-system" rows="3">${esc(S.system)}</textarea>
+        <label>Temperature</label><input id="s-temperature" type="number" step="0.1" value="${S.temperature}">
+        <label>Longest answer (tokens)</label><input id="s-num_predict" type="number" value="${S.num_predict}">
+        <label>Top P</label><input id="s-top_p" type="number" step="0.05" value="${S.top_p}">
+        <label>Top K</label><input id="s-top_k" type="number" value="${S.top_k}">
+        <label>Repeat penalty</label><input id="s-repeat_penalty" type="number" step="0.05" value="${S.repeat_penalty}">
+        <label>Context (tokens)</label><input id="s-num_ctx" type="number" step="1024" value="${S.num_ctx}">
+        <label>Seed</label><input id="s-seed" placeholder="Blank for a new one each time" value="${esc(S.seed)}">
+      </div>` : ""}
+      <div class="msgs" id="msgs">
+        ${!chat || !chat.messages.length ? `<p class="muted">Ask anything. It runs on this computer.</p>` : ""}
+        ${(chat?.messages || []).map((m) => `<div class="msg ${m.role}">${m.thinking ? `<details><summary class="muted">Thinking</summary><div class="think">${esc(m.thinking)}</div></details>` : ""}${(m.tools || []).map((t) => `<div class="tool">${esc(t)}</div>`).join("")}${m.role === "assistant" ? md(m.content) : esc(m.content)}${m.meta ? `<div class="meta">${esc(m.meta)}</div>` : ""}</div>`).join("")}
+        <div id="live"></div>
+      </div>
+      <div class="row"><textarea id="input" rows="2" placeholder="Ask… (Enter sends, Shift+Enter for a new line)"></textarea>
+        ${controller ? `<button id="stop">Stop</button>` : `<button class="primary" id="send">Send</button>`}</div>
+    </div></div>`;
+  $("#new").onclick = () => { current = null; draw(); };
+  v.querySelectorAll("[data-open]").forEach((d) => (d.onclick = (e) => { if (e.target.dataset.del || controller) return; current = d.dataset.open; draw(); }));
+  v.querySelectorAll("[data-del]").forEach((b) => (b.onclick = () => { chats = chats.filter((c) => c.id !== b.dataset.del); if (current === b.dataset.del) current = null; save(); draw(); }));
+  $("#toggle").onclick = () => { showSettings = !showSettings; draw(); };
+  $("#model").onchange = (e) => { settings.model = e.target.value; if (chat) chat.model = e.target.value; save(); };
+  $("#mcp").onchange = (e) => { settings.mcp = e.target.checked; save(); };
+  v.querySelectorAll("[id^=s-]").forEach((i) => (i.onchange = () => { const k = i.id.slice(2); settings[k] = k === "system" || k === "seed" ? i.value : Number(i.value); save(); }));
+  const input = $("#input");
+  input.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } };
+  if ($("#send")) $("#send").onclick = send;
+  if ($("#stop")) $("#stop").onclick = () => controller && controller.abort();
+  if (live) renderLive();
+  $("#msgs").lastElementChild?.scrollIntoView({ block: "end" });
+}
+function renderLive() {
+  const el = $("#live"); if (!el || !live) return;
+  el.innerHTML = `<div class="msg assistant">${live.thinking ? `<div class="think">Thinking… ${esc(live.thinking)}</div>` : ""}${live.tools.map((t) => `<div class="tool">${esc(t)}</div>`).join("")}${live.text ? md(live.text) : `<span class="muted">Thinking… (the first message also loads the model)</span>`}</div>`;
+  el.scrollIntoView({ block: "end" });
+}
+async function send() {
+  const text = $("#input").value.trim();
+  const model = $("#model").value;
+  if (!text || controller || !model) return;
+  let chat = chats.find((c) => c.id === current);
+  if (!chat) { chat = { id: Date.now().toString(36), title: text.slice(0, 48), model, messages: [] }; chats.unshift(chat); current = chat.id; }
+  chat.model = model;
+  chat.messages.push({ role: "user", content: text });
+  save();
+  const S = settings;
+  const options = { temperature: S.temperature, num_predict: S.num_predict, top_p: S.top_p, top_k: S.top_k, repeat_penalty: S.repeat_penalty, num_ctx: S.num_ctx };
+  if (String(S.seed).trim() !== "") options.seed = Number(S.seed);
+  const messages = (S.system.trim() ? [{ role: "system", content: S.system }] : []).concat(chat.messages.map((m) => ({ role: m.role, content: m.content })));
+  controller = new AbortController();
+  live = { text: "", thinking: "", tools: [] };
+  draw();
+  const started = performance.now();
+  let tokens = 0, error = null;
+  try {
+    const r = await fetch("/api/chat", { method: "POST", signal: controller.signal, headers: { "content-type": "application/json" }, body: JSON.stringify({ model, messages, stream: true, options, mcp: S.mcp }) });
+    if (!r.ok) { const t = await r.text(); let m = t; try { const j = JSON.parse(t); m = j.error?.message || j.error || t; } catch {} throw new Error(m); }
+    const reader = r.body.getReader(); const dec = new TextDecoder(); let buf = "";
+    for (;;) {
+      const { done, value } = await reader.read(); if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1); if (!line) continue;
+        const v = JSON.parse(line);
+        if (v.error) throw new Error(v.error);
+        if (v.joy_tool?.type === "call") live.tools.push(`used ${v.joy_tool.name} ${JSON.stringify(v.joy_tool.arguments)}`);
+        if (v.message?.thinking) live.thinking += v.message.thinking;
+        if (v.message?.content) live.text += v.message.content;
+        if (v.done) tokens = v.eval_count || 0;
+      }
+      renderLive();
+    }
+  } catch (e) { error = e.name === "AbortError" ? "Stopped." : e.message; }
+  const secs = (performance.now() - started) / 1000;
+  if (live.text) chat.messages.push({ role: "assistant", content: live.text, thinking: live.thinking, tools: live.tools, meta: tokens ? `${tokens} tokens · ${secs.toFixed(1)}s · ${(tokens / secs).toFixed(0)} tokens/s` : "" });
+  controller = null; live = null; save(); draw();
+  if (error) notice(error, false);
+}
+
+// ── Speed tests ──
+async function drawSpeed(v) {
+  const r = (await get("/v1/engine/bench")).results || [];
+  v.innerHTML = `<section><h2>Speed tests</h2><p class="muted">Each test reads the same fixed text and writes 64 tokens, the same test as Joy OS's <code>joy-engine bench</code>, so computers can be compared. Run one from Models.</p>
+    ${r.length ? `<table><tr><th>Model</th><th>Reads</th><th>Writes</th><th>Load</th><th>On</th><th>When</th></tr>${r.map((b) => `<tr><td class="name">${esc(b.model)}</td><td>${b.read_per_sec} tokens/s</td><td>${b.write_per_sec} tokens/s</td><td>${(b.load_ms / 1000).toFixed(1)} s</td><td>${b.gpu ? "graphics card" : "processor"}</td><td class="muted">${new Date(b.at * 1000).toLocaleString()}</td></tr>`).join("")}</table>` : `<p class="muted">No speed tests yet.</p>`}</section>`;
+}
+
+// ── MCP servers ──
+async function drawMcp(v) {
+  const s = await get("/v1/mcp/servers");
+  const list = s.servers || [];
+  v.innerHTML = `<section><h2>MCP servers</h2><p class="muted">Chats and agents that turn on MCP get these servers' tools, and the engine runs the tools itself. Joy Local AI is an MCP server too, at <code>${location.origin}/mcp</code>.</p>
+    ${list.map((m) => `<div class="card"><div class="row"><span class="name">${esc(m.name)}</span><span class="tag">${m.connected ? "connected" : "not connected"}</span><span class="muted">${(m.tools || []).length} tools</span><span class="gap"></span><button data-test="${esc(m.name)}">Test</button><button data-rm="${esc(m.name)}">Remove</button></div>${m.error ? `<p class="bad">${esc(m.error)}</p>` : ""}</div>`).join("") || `<p class="muted">None yet.</p>`}
+  </section>
+  <section><h2>Add one</h2><div class="form">
+    <label>Name</label><input id="m-name" placeholder="files">
+    <label>Command</label><input id="m-cmd" placeholder="npx -y @modelcontextprotocol/server-filesystem C:\\Users\\me\\Documents">
+    <label>Or web address</label><input id="m-url" placeholder="https://example.com/mcp">
+    <label></label><div><button class="primary" id="m-add">Add</button></div></div>
+    <p class="muted">Settings are kept in <code>${esc(s.config)}</code>.</p></section>`;
+  $("#m-add").onclick = async () => {
+    const name = $("#m-name").value.trim(); const cmd = $("#m-cmd").value.trim().split(/\s+/).filter(Boolean); const url = $("#m-url").value.trim();
+    if (!name || (!cmd.length && !url)) return notice("Give it a name and a command or a web address.", false);
+    const config = url ? { url } : { command: cmd[0], args: cmd.slice(1) };
+    try { await api("PUT", "/v1/mcp/servers/" + encodeURIComponent(name), config); notice("Added " + name); } catch (e) { notice(e.message, false); }
+    draw();
+  };
+  v.querySelectorAll("[data-test]").forEach((b) => (b.onclick = async () => { try { const r = await api("POST", `/v1/mcp/servers/${encodeURIComponent(b.dataset.test)}/test`); notice(`${b.dataset.test}: ${(r.tools || []).length} tools`); } catch (e) { notice(e.message, false); } }));
+  v.querySelectorAll("[data-rm]").forEach((b) => (b.onclick = async () => { if (!confirm("Remove " + b.dataset.rm + "?")) return; await api("DELETE", "/v1/mcp/servers/" + encodeURIComponent(b.dataset.rm)).catch((e) => notice(e.message, false)); draw(); }));
+}
+
+// ── Agents ──
+async function drawAgents(v) {
+  const a = await get("/v1/agents");
+  const list = Object.entries(a.agents || {}).map(([name, d]) => Object.assign({ name }, d));
+  v.innerHTML = `<section><h2>Agents (A2A)</h2><p class="muted">Agents here answer other agents over A2A at <code>${location.origin}/a2a/&lt;name&gt;</code>. Make and edit them in JoyCreate's Local AI page or with <code>PUT /v1/agents/&lt;name&gt;</code>.</p>
+    ${list.map((g) => `<div class="card"><span class="name">${esc(g.name)}</span> <span class="muted">${esc(g.model || "")} ${esc(g.description || "")}</span></div>`).join("") || `<p class="muted">None yet.</p>`}</section>`;
+}
+
+// ── Connect apps ──
+async function drawConnect(v) {
+  const o = location.origin;
+  v.innerHTML = `<section><h2>Use it from other apps</h2>
+    <div class="card"><b>As Ollama</b><p>Apps made for Ollama work unchanged at <code>${o}</code>${location.port !== "11434" ? `, and at <code>http://127.0.0.1:11434</code> when Ollama itself isn't running` : ""}: <code>/api/chat</code>, <code>/api/generate</code>, <code>/api/tags</code>, <code>/api/pull</code>, <code>/api/embed</code>…</p></div>
+    <div class="card"><b>As OpenAI</b><p>Base URL <code>${o}/v1</code>, any API key: <code>/v1/chat/completions</code> with tool calling and JSON output, <code>/v1/completions</code>, <code>/v1/embeddings</code>, <code>/v1/models</code>.</p></div>
+    <div class="card"><b>As an MCP server</b><p><code>${o}/mcp</code> over HTTP, or <code>joy-engine mcp</code> for apps that start a program.</p></div>
+    <div class="card"><b>From the command line</b><p><code>joy-engine list</code> · <code>joy-engine model</code> · <code>joy-engine use NAME</code> · <code>joy-engine bench --model NAME</code> · <code>joy-engine devices</code></p></div>
+  </section>`;
+}
+
+const VIEWS = { models: drawModels, get: drawGet, chat: drawChat, speed: drawSpeed, mcp: drawMcp, agents: drawAgents, connect: drawConnect };
+let drawing = Promise.resolve();
+function draw() {
+  drawTabs();
+  drawing = drawing.then(async () => {
+    const v = $("#view");
+    try { await (VIEWS[tab] || drawModels)(v); } catch (e) { v.innerHTML = `<p class="bad">${esc(e.message)}</p>`; }
+  });
+}
+heartbeat(); setInterval(heartbeat, 5000);
+// Lists that change on their own (loaded models, downloads) refresh while nothing is being typed.
+setInterval(() => { if ((tab === "models" || tab === "get") && !busy && !document.activeElement?.matches("input,textarea,select")) draw(); }, 4000);
+draw();
+</script>
+</body>
+</html>

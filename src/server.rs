@@ -21,7 +21,8 @@ pub type AppState = Arc<Engine>;
 
 pub fn router(engine: Arc<Engine>) -> Router {
     Router::new()
-        .route("/", get(|| async { "Joy Engine is running" }))
+        .route("/", get(crate::studio::root))
+        .route("/studio", get(crate::studio::page))
         .route("/health", get(|| async { Json(json!({ "status": "ok" })) }))
         .route("/v1/engine/status", get(status))
         .route("/v1/engine/unload", post(unload))

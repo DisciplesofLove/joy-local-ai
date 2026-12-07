@@ -1,12 +1,14 @@
-# Builds joy-engine.exe (llama.cpp + Vulkan) and copies it next to joycreate-rust.exe.
+# Builds joy-engine.exe (Joy Local AI: llama.cpp + Vulkan) on Windows.
 #
 # Why a script: llama.cpp's Vulkan shader generator is a nested CMake project
 # whose MSBuild paths overflow Windows' 260-character limit, so this uses Ninja
 # from the Visual Studio Build Tools and a short target folder.
 #
-#   ./build.ps1            release build, copied to ../target/{debug,release}
-#   ./build.ps1 -Cpu       without Vulkan (CPU only)
-param([switch]$Cpu, [switch]$Debug, [switch]$Test)
+#   ./build.ps1                  release build in D:\jet (or ~\.jet)
+#   ./build.ps1 -Cpu             without Vulkan (processor only)
+#   ./build.ps1 -Test            run the tests
+#   ./build.ps1 -CopyTo A,B      also copy joy-engine.exe into folders A and B
+param([switch]$Cpu, [switch]$Debug, [switch]$Test, [string[]]$CopyTo = @())
 $ErrorActionPreference = "Stop"
 
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -41,13 +43,12 @@ if ($code -eq 0 -and -not $Test) {
 
 $buildProfile = if ($Debug) { "debug" } else { "release" }
 $exe = "$env:CARGO_TARGET_DIR\$buildProfile\joy-engine.exe"
-$appTarget = Join-Path $PSScriptRoot "..\target"
-foreach ($dir in @("debug", "release")) {
-    $dest = Join-Path $appTarget $dir
+Write-Host "Built $exe"
+foreach ($dest in $CopyTo) {
     New-Item -ItemType Directory -Force $dest | Out-Null
     Copy-Item $exe $dest -Force
+    Write-Host "joy-engine.exe copied to $dest"
 }
-Write-Host "joy-engine.exe copied to $appTarget\{debug,release}"
 }
 } finally {
     Get-ChildItem env: | Where-Object { -not $savedEnv.ContainsKey($_.Name) } | ForEach-Object { Remove-Item "env:$($_.Name)" }
