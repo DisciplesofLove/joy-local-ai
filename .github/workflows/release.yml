@@ -56,7 +56,7 @@ jobs:
           cache: true
       - name: Vulkan and build tools (Linux)
         if: startsWith(matrix.os, 'ubuntu')
-        run: sudo apt-get update && sudo apt-get install -y cmake clang libvulkan-dev glslc
+        run: sudo apt-get update && sudo apt-get install -y cmake clang libvulkan-dev glslc spirv-headers
       - name: MSVC tools (Windows)
         if: matrix.os == 'windows-latest'
         uses: ilammy/msvc-dev-cmd@v1
@@ -67,11 +67,12 @@ jobs:
           choco install ninja -y --no-progress
           echo "CARGO_TARGET_DIR=C:/t" >> "$GITHUB_ENV"
           echo "CMAKE_GENERATOR=Ninja" >> "$GITHUB_ENV"
+      # pwsh, because Git Bash's own `link` would shadow MSVC's link.exe on Windows.
       - name: Test
-        shell: bash
+        shell: pwsh
         run: cargo test --release ${{ matrix.features }}
       - name: Build
-        shell: bash
+        shell: pwsh
         run: cargo build --release --locked ${{ matrix.features }}
       - name: Name it
         shell: bash
