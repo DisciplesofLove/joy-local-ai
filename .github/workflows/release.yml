@@ -54,6 +54,14 @@ jobs:
         with:
           version: 1.4.309.0
           cache: true
+      - name: SPIR-V headers (Windows; the SDK action leaves them out)
+        if: matrix.os == 'windows-latest' && matrix.features == ''
+        shell: bash
+        run: |
+          git clone --depth 1 https://github.com/KhronosGroup/SPIRV-Headers "$RUNNER_TEMP/spirv"
+          cmake -S "$RUNNER_TEMP/spirv" -B "$RUNNER_TEMP/spirv/build" -DCMAKE_INSTALL_PREFIX=C:/spirv -DSPIRV_HEADERS_ENABLE_TESTS=OFF
+          cmake --install "$RUNNER_TEMP/spirv/build"
+          echo "CMAKE_PREFIX_PATH=C:/spirv" >> "$GITHUB_ENV"
       - name: Vulkan and build tools (Linux)
         if: startsWith(matrix.os, 'ubuntu')
         run: sudo apt-get update && sudo apt-get install -y cmake clang libvulkan-dev glslc spirv-headers
